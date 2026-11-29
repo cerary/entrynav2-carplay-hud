@@ -9,6 +9,10 @@
 将 iPhone **CarPlay 实时导航引导（矢量转向/环岛/终点图标、出口角度与岔路、距离/单位、中文/英文路名、车道引导）** 实时投射到 **MINI / BMW EntryNav2** 主机的原厂光学风挡抬头显示（MOST `FBlock 0x82 / Inst 0x00` `HUDTerminal`）。
 
 > 本仓库仅包含车机端纯 C 核心工程（`carplay-shim.so`、`hud_bridge`、`hud_probe`、`rgd_listen`、渲染器、单元测试与 systemd 部署模板），不含 Android 调试端 APK 与车机专有闭源库。
+>
+> **⚠️ 使用前置条件（请先阅读）**：
+> - 本项目所有部署、运行库提取、交叉链接与服务注入操作，**均以“你的 EntryNav2 小主机已通过 ENET 开通 `root` SSH 登录权限”为绝对前提**（且车辆需原厂/已配置 CarPlay 与光学 MOST HUD）。
+> - **出于主机厂版权、系统安全与合规原因，本仓库不提供任何开通/解锁车机 SSH `root` 权限的方法、工具、密钥或刷机教程**；未获取车机 SSH `root` 权限前，无法使用本仓库中的部署方案。
 
 ---
 

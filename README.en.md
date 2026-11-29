@@ -9,6 +9,10 @@
 Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination icons, exit angles & junction branches, distance/units, UTF-16BE street names, and lane guidance) rendered onto the factory windshield Head-Up Display of **MINI / BMW EntryNav2** head units over MOST `FBlock 0x82 / Inst 0x00` (`HUDTerminal`).
 
 > This repository contains only the pure-C head-unit core (`carplay-shim.so`, `hud_bridge`, `hud_probe`, `rgd_listen`, renderer, unit tests, and `systemd` templates). It excludes the Android companion APK and proprietary head-unit libraries.
+>
+> **⚠️ Prerequisites (Read First)**:
+> - Everything in this repository (extracting head-unit libraries for cross-linking, uploading binaries, injecting `carplay-shim.so`, and managing `systemd` units) **strictly assumes your EntryNav2 head unit already has `root` SSH access enabled over ENET** (alongside working CarPlay and the factory optical MOST HUD).
+> - **Due to OEM copyright, security, and compliance considerations, this repository does NOT provide any methods, tools, keys, or guides for unlocking or enabling `root` SSH access on the head unit.** Without existing `root` SSH access to your head unit, you cannot deploy this project.
 
 ---
 
