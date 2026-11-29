@@ -78,21 +78,56 @@ static pthread_t       g_worker_thread;
 static pthread_once_t  g_init_once = PTHREAD_ONCE_INIT;
 static int             g_dgram_fd = -1;
 
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static int             g_log_dgram_fd = -1;
+
 static void shim_log(const char *fmt, ...) {
     if (!g_debug_log) return;
-    int fd = open("/tmp/carplay_shim.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) return;
-    FILE *f = fdopen(fd, "a");
-    if (!f) { close(fd); return; }
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    fprintf(f, "[%ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000L);
+    char line[512];
+    int head = snprintf(line, sizeof(line), "[%ld.%03ld] ", (long)ts.tv_sec, ts.tv_nsec / 1000000L);
+    if (head < 0 || head >= (int)sizeof(line)) return;
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(f, fmt, ap);
+    int body = vsnprintf(line + head, sizeof(line) - (size_t)head, fmt, ap);
     va_end(ap);
-    fputc('\n', f);
-    fclose(f);
+    if (body < 0) return;
+    size_t total = (size_t)head + (size_t)body;
+    if (total >= sizeof(line)) total = sizeof(line) - 1;
+
+    int sent = 0;
+    if (pthread_mutex_trylock(&g_log_mu) == 0) {
+        if (g_log_dgram_fd < 0) {
+            g_log_dgram_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+        }
+        if (g_log_dgram_fd >= 0) {
+            struct sockaddr_un addr;
+            memset(&addr, 0, sizeof(addr));
+            addr.sun_family = AF_UNIX;
+            snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", HUD_LOG_INGEST_SOCK_PATH);
+            if (sendto(g_log_dgram_fd, line, total, MSG_DONTWAIT,
+                       (const struct sockaddr *)&addr, sizeof(addr)) == (ssize_t)total) {
+                sent = 1;
+            }
+        }
+        pthread_mutex_unlock(&g_log_mu);
+    }
+
+    /* Fallback to bounded 32KB file only if bridge log ingest socket is unavailable */
+    if (!sent) {
+        int fd = open("/tmp/carplay_shim.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+        if (fd < 0) return;
+        off_t sz = lseek(fd, 0, SEEK_END);
+        if (sz > 32 * 1024) {
+            ftruncate(fd, 0);
+            lseek(fd, 0, SEEK_SET);
+        }
+        line[total] = '\n';
+        ssize_t wr = write(fd, line, total + 1);
+        (void)wr;
+        close(fd);
+    }
 }
 
 static void resolve_syms(void) {

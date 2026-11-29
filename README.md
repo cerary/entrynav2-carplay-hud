@@ -95,10 +95,11 @@ hud-port/
 │   ├── carplay_shim.c                # CARPLAY 进程 LD_PRELOAD 非阻塞 iAP2 钩子
 │   ├── hud_bridge.c                  # 主桥接守护进程：MHP/MOST 会话管理、保活与热渲染
 │   ├── hud_render.c                  # iAP2 状态机、硬件圆弧与多边形渲染、UTF-16BE 编码
-│   ├── hud_probe.c                   # MOST 0x82/0x00 只读探测 / 8 秒独立画图自检工具
+│   ├── hud_probe.c                   # MOST 0x82/0x00 只读探测 / 8 秒画图自检 / --stream-logs 实时回传
 │   └── rgd_listen.c                  # /tmp/carplay_rgd.sock 实时抓包解码器（支持 --redact 脱敏）
 ├── tests/
-│   └── test_hud_render.c             # 主机端单元测试（-Wall -Wextra -Werror）
+│   ├── test_hud_render.c             # 渲染器与 iAP2 状态机主机端单元测试（-Wall -Wextra -Werror）
+│   └── test_hud_bridge.c             # 桥接调度器主机端单元测试（模拟时钟与抢占/恢复状态机）
 └── systemd/
     ├── hud-bridge.service            # hud_bridge 独立 systemd 服务模板
     ├── hud-bridge-persist.service    # 持久化桥接服务模板
@@ -133,25 +134,26 @@ hud-port/
   - **掉头**：两段直杆由一条 `0x021E` 上半圆连接；左、右掉头镜像排列，半圆都从 3 点钟沿上侧画到 9 点钟。
   - **环岛**：灰色完整圆环和未选出口先画；白色进环直杆、选中圆弧、出环直杆与开口箭头随后叠加。`ExitAngle` 决定出口，`DrivingSide` 决定从哪一侧绕行。
   - **高速变道（`52/53`）与到达终点（`10/12/24/25/27` / `route_state=2`）**：变道与左/右偏置终点使用 `0x021E HUD_CIRCLE_ARC` 双切圆 S 弯实现无锯齿过渡；终点采用原厂 `GI: DestinationMan` 风格（`0x021E HUD_CIRCLE_FILLED` 实心圆点 + 向上箭头）。
-- **`1.LaneGuidance`（`184×17`）车道条**：
+- **车道引导（合成于 `1.GuidingIcon` 顶部 27px）**：
   - 解析 `0x5204` 各车道的 `position`、`status`（0=不可用灰、1=可用白、2=推荐白）、多方向 `angles[]` 与 `highlighted_angle` 现场绘制；兼容未下发 `0x0012` 显隐标志时的索引兜底显示。
-  - 这版使用独立的车道画布。最多直接显示 7 条；8 条车道时围绕可用或推荐车道显示 6 条，用省略点标明未显示的一侧或两侧。
-- **中文路名编码 `hud_encode_most_string()`**：
-  - 纯 ASCII 使用 `0x01` + 8-bit + `0x00`；
-  - 含中文/非 ASCII 字符自动转为 `0x00` + **UTF-16 Big-Endian** + `0x0000` 结束符（已核对 `libvmostcpp.so.1.6.0` `writeMOSTString`）。
+  - 当有车道引导时，自动在 `1.GuidingIcon`（`120×72`）顶部 `27px` 区域放大绘制车道条（约 `1.6×` 增高，与距离数字横向对齐），并将下方转向箭头等比缩放下移至底部的 `45px` 区域；紧凑宽度下最多直接显示 5 条车道，超出时围绕可用/推荐车道显示 4 条并用 `0x021E` 省略点标明未显示侧。
+- **中文路名编码与文本清洗**：
+  - `sanitize_street_text()` 自动过滤非 BMP Emoji（避免字库缺字）、折叠换行/控制符并截断至 24 字符；收到空路名/空目的地增量包时不覆盖已缓存的当前路名，切换导航 App（如 Apple 地图 ↔ 高德）或新路线更短时自动清掉旧动作缓存。
+  - `hud_encode_most_string()`：纯 ASCII 使用 `0x01` + 8-bit + `0x00`；含中文/非 ASCII 字符自动转为 `0x00` + **UTF-16 Big-Endian** + `0x0000` 结束符（已核对 `libvmostcpp.so.1.6.0` `writeMOSTString`）。
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
-- 连接 `/var/run/vmost_sockstream`（`vmostConnect(..., use_glib_mainloop=0)`，纯 `poll()` 事件驱动）并创建 `/tmp/carplay_rgd.sock`（`chmod 0666` 确保 UID 1081 可写）。
+- 连接 `/var/run/vmost_sockstream`（`vmostConnect(..., use_glib_mainloop=0)`，纯 `poll()` 事件驱动）并创建 `/tmp/carplay_rgd.sock`（`chmod 0666` 确保 UID 1081 可写），同时提供 `/tmp/hud_log.sock` 与 `/tmp/hud_log_ingest.sock`（64 KB 内存环形缓冲）供 `hud_probe --stream-logs` 实时回传桥接与 Shim 日志。
 - 向 `0xF1/0x05/0x000C` 打开 MHP 通道，向 `0x82/0x00` 创建：
   - `TopFrame` (`0x08`)、`Distance`/`Unit`/`ComingStreet` (`0x03`)、`1.GuidingIcon`/`2.GuidingIcon` (`0x04`)、`1.LaneGuidance`/`2.LaneGuidance` (`0x04`)。
-- 采用 `FNV-1a content_hash` 差异渲染 + **双缓冲 `SwitchVisibility` (`0x020E`)**。
-- **长途保活与防抢占**：
-  - 导航激活且画面静止（如长直路段数公里数字不变）时，每 **15 秒** 自动发送一次 `SetVisibility(TopFrame, 1)` + 图标可见性刷新并 `Flush`，防止 `HUDTerminal` 长时无报文后隐藏；
-  - 收到 HUD 的 `Error` 或 `ErrorAck` 时，桥接进程释放当前会话并暂停 5 秒，给原厂导航让位。错误回包本身并不说明是哪一种原厂提示。
+- **分级哈希差异渲染**：将 `icon_hash`、`lane_hash` 与整体 `content_hash` 拆分；日常每秒距离倒计时仅刷新 `Distance`/`Unit` 文本，不重复擦写/双缓冲切换图形画布，消除闪烁并降低 MOST 总线负载。
+- **长途保活与原厂让权恢复**：
+  - 静止画面每 **12 秒** 自动执行一次完整刷新保活，防止 `HUDTerminal` 长时无报文后隐藏；
+  - 监听外部 `CREATE_INSTANCE (0x0200)`、`SET_VISIBILITY Status (0x0204)` 与每秒 `0x0205` (`IsVisible`) 轮询状态：若确认被原厂界面抢占则暂停覆盖让权；若车机对 `0x0205` 静默无回复，则在 15 秒温和恢复（`[HUD_PROBE]`）后自动清除让权锁，避免开机初始化报文将正常导航锁死在 15 秒一刷。
+  - 收到 HUD 的 `Error` 或 `ErrorAck` 时，释放当前会话并暂停 5 秒，给原厂导航让位。
   - `--test-lanes` 显示 8 秒测试画面后释放会话；`[RGD]` 在普通导航模式记录状态与报文计数，不记录路名。
 
 #### 4. [`src/hud_probe.c`](src/hud_probe.c) 与 [`src/rgd_listen.c`](src/rgd_listen.c)
-- `hud_probe`：用于验证本机 MOST 地址、`MPR`、注册表中的 `0x82/0x00` 设备地址（`--status` / `--probe-read` / `--test-draw`）。
+- `hud_probe`：用于验证本机 MOST 地址、`MPR`、注册表中的 `0x82/0x00` 设备地址（`--status` / `--probe-read` / `--test-draw`），以及通过 `--stream-logs` 从 `/tmp/hud_log.sock` 实时流式输出日志。
 - `rgd_listen`：独立接收 `/tmp/carplay_rgd.sock` 的报文并解码，`--redact` 可隐藏街道与目的地。它和 `hud_bridge` 使用同一个接收地址，不能同时作为接收端运行。
 
 ---
@@ -208,7 +210,18 @@ systemctl daemon-reload && systemctl start hud-bridge.service && systemctl resta
 
 ---
 
-## 九、原创版权声明与非商业开源许可
+## 九、版本演进与更新说明
+
+| 版本 / 提交 | 核心优化与改进项 |
+|---|---|
+| **`v0.13.16`**（当前） | • **复合布局与尺寸放大**：将多车道条合成到 `1.GuidingIcon`（`120×72`）顶部 `27px` 区域（高度提升约 `1.6×` 且与距离对齐），下方 `45px` 缩放展示转向箭头，`HUD_MAX_POLYS` 扩至 `96`。<br>• **文本清洗与跨导航切换**：新增 `sanitize_street_text()` 过滤非 BMP Emoji 与换行并截断至 24 字；忽略空路名增量覆盖；切换 Apple/高德等导航源或新路线更短时自动清理旧动作与车道缓存，并增加最近动作回退。<br>• **分级哈希差异渲染**：拆分 `icon_hash`/`lane_hash` 与 `content_hash`，日常倒计时仅更新文本，减少无效矢量重绘。<br>• **实时日志流与 Shim 有界兜底**：`hud_bridge` 新增 `/tmp/hud_log.sock`（64 KB 环形缓冲）与 `hud_probe --stream-logs` 实时回传；`carplay-shim.so` 日志改走非阻塞数据报并在离线时限制 32 KB 回滚。<br>• **原厂让权超时恢复与时钟修复**：修复 `EXTERNAL CREATE` 触发时 `tnow` 无符号下溢立即误恢复的竞态；在车机 `0x0205`（`IsVisible`）无回复时，15 秒温和恢复后自动清除 `oem_preempted`，避免整趟行程被锁死在 15 秒刷新一次；新增 `tests/test_hud_bridge.c` 调度器主机单测。<br>• *已知待验证项*：实车原厂导航/车机地图限速摄像头弹窗在不同触发方式下的检测与让权优先级仍待后续实路对比确认。 |
+| **`d2d6598` / `ec7ee08`** | • 严格对齐 EntryNav2 `0x021E` 圆弧硬件坐标系（`0 = 3 点钟逆时针`、`0.1°` 精度），修复转角/掉头/环岛弧段方向并补充几何回归测试。<br>• 完善双语架构文档与各模块协议细节说明。 |
+| **`4a1b063` / `dd0264b`** | • 引入 `0x021E` 原生圆弧、环岛底环、`DestinationMan` 风格到达实心圆标与高速变道 S 弯渲染。<br>• 新增 `docs/hud_render_showcase.png` 矢量光栅总览与实车挡风玻璃效果照片。 |
+| **`7e22fad` ~ `8671c7e`** | • 初始开源核心框架（`v0.13.5`）：完成 `carplay-shim.so` 非阻塞 `0x1D01`/`0x52xx` 捕获、`hud_bridge` MHP/MOST 双缓冲实时投射、UTF-16BE 中文路名、`systemd` 临时/持久化模板与 PolyForm Noncommercial 1.0.0 许可。 |
+
+---
+
+## 十、原创版权声明与非商业开源许可
 
 - **版权声明**：`Copyright (c) 2026 cerary. All rights reserved.`
 - **原创性说明**：本仓库中的所有 C 语言源码均为作者基于实车抓包与二进制分析**独立原创编写**，不包含任何第三方源码或静态图片素材；链接所需的 `libvmostclient.so.1` 与 `libvmost.so.1` 为车机原厂系统库（本仓库不提供）。

@@ -10,10 +10,13 @@ if [ -z "$READELF" ] && [ -x "$HOME/Library/Android/sdk/ndk/28.2.13676358/toolch
   READELF="$HOME/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-readelf"
 fi
 
-echo "[0/4] Running host unit test test_hud_render..."
+echo "[0/4] Running host unit tests (test_hud_render, test_hud_bridge)..."
 cc -Wall -Wextra -Werror -O2 -I"$ROOT/include" "$ROOT/tests/test_hud_render.c" "$ROOT/src/hud_render.c" -lm -o "${TMPDIR:-/tmp}/test_hud_render_host"
 "${TMPDIR:-/tmp}/test_hud_render_host"
 rm -f "${TMPDIR:-/tmp}/test_hud_render_host"
+cc -Wall -Wextra -Werror -Wno-unused-function -O2 -I"$ROOT/include" "$ROOT/tests/test_hud_bridge.c" "$ROOT/src/hud_render.c" -lm -o "${TMPDIR:-/tmp}/test_hud_bridge_host"
+"${TMPDIR:-/tmp}/test_hud_bridge_host"
+rm -f "${TMPDIR:-/tmp}/test_hud_bridge_host"
 
 if [ ! -f "$RUNTIME_LIB/libvmostclient.so.1.6.0" ] || [ ! -f "$RUNTIME_LIB/libvmost.so.1.6.0" ]; then
   echo "ERROR: Missing EntryNav2 runtime libraries under RUNTIME_LIB=$RUNTIME_LIB" >&2

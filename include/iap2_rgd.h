@@ -87,7 +87,9 @@ extern "C" {
 #define IAP2_LANE_ANGLE                       0x0002  /* i16 (repeatable, degrees) */
 #define IAP2_LANE_HIGHLIGHTED_ANGLE           0x0003  /* i16 (degrees) */
 
-#define CARPLAY_RGD_SOCK_PATH "/tmp/carplay_rgd.sock"
+#define CARPLAY_RGD_SOCK_PATH      "/tmp/carplay_rgd.sock"
+#define HUD_LOG_STREAM_SOCK_PATH   "/tmp/hud_log.sock"
+#define HUD_LOG_INGEST_SOCK_PATH   "/tmp/hud_log_ingest.sock"
 
 static inline uint16_t iap2_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);

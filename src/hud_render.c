@@ -84,6 +84,79 @@ static const RgdManeuver *find_maneuver(const RgdState *st, uint16_t idx) {
     return NULL;
 }
 
+static void sanitize_street_text(char *dst, size_t dst_cap, const char *src, size_t max_chars) {
+    if (!dst || dst_cap == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t out_pos = 0;
+    size_t chars = 0;
+    int pending_space = 0;
+    const uint8_t *p = (const uint8_t *)src;
+    while (*p && chars < max_chars) {
+        const uint8_t *prev = p;
+        uint32_t cp = 0;
+        uint8_t c0 = p[0];
+        size_t adv = 1;
+        if (c0 < 0x80) {
+            cp = c0;
+            adv = 1;
+        } else if ((c0 & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+            adv = 2;
+        } else if ((c0 & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+            adv = 3;
+        } else if ((c0 & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+            cp = ((uint32_t)(c0 & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+                 ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+            adv = 4;
+        } else {
+            p++;
+            continue;
+        }
+        p += adv;
+
+        /* Skip non-BMP symbols (emoji/icons > 0xFFFF) that EntryNav2 HUD font cannot render */
+        if (cp > 0xFFFFu) continue;
+        /* Normalize control chars / newlines / tabs to collapsed single spaces */
+        if (cp <= 0x20u || cp == 0x7Fu) {
+            if (out_pos > 0) pending_space = 1;
+            continue;
+        }
+        size_t need = (pending_space ? 1u : 0u) + adv;
+        if (out_pos + need >= dst_cap) break;
+        if (pending_space) {
+            if (chars + 1 >= max_chars) break;
+            dst[out_pos++] = ' ';
+            chars++;
+            pending_space = 0;
+        }
+        memcpy(dst + out_pos, prev, adv);
+        out_pos += adv;
+        chars++;
+    }
+    dst[out_pos] = '\0';
+}
+
+static const RgdManeuver *find_nearest_maneuver(const RgdState *st, uint16_t target_idx) {
+    const RgdManeuver *exact = find_maneuver(st, target_idx);
+    if (exact) return exact;
+    const RgdManeuver *best_after = NULL;
+    const RgdManeuver *best_before = NULL;
+    for (int i = 0; i < HUD_MAX_MANEUVERS; i++) {
+        if (!st->maneuvers[i].valid) continue;
+        uint16_t idx = st->maneuvers[i].index;
+        if (idx >= target_idx) {
+            if (!best_after || idx < best_after->index) best_after = &st->maneuvers[i];
+        } else {
+            if (!best_before || idx > best_before->index) best_before = &st->maneuvers[i];
+        }
+    }
+    return best_after ? best_after : best_before;
+}
+
 static RgdLaneEvent *find_or_alloc_lane_event(RgdState *st, uint16_t idx) {
     for (int i = 0; i < HUD_MAX_LANE_EVENTS; i++) {
         if (st->lane_events[i].valid && st->lane_events[i].index == idx) {
@@ -173,9 +246,16 @@ int rgd_state_ingest(RgdState *st, const uint8_t *buf, size_t len, uint64_t now_
     if (msg_id == IAP2_MSG_ROUTE_GUIDANCE_UPDATE) {
         size_t pos = 6;
         uint8_t prev_rs = st->route_state;
+        uint16_t prev_man_idx = st->has_man_current ? st->man_current_idx : 0xFFFF;
+        uint16_t prev_man_count = st->man_count;
+        char prev_source[64];
+        snprintf(prev_source, sizeof(prev_source), "%s", st->source_name);
         uint8_t saw_rs = 0;
         uint8_t saw_lane_idx = 0;
         uint8_t saw_lane_show = 0;
+        uint8_t saw_source = 0;
+        uint8_t saw_cur_road = 0;
+        uint8_t saw_dest = 0;
 
         while (pos + 4 <= len) {
             uint16_t tlen = iap2_be16(buf + pos);
@@ -191,12 +271,28 @@ int rgd_state_ingest(RgdState *st, const uint8_t *buf, size_t len, uint64_t now_
                 case IAP2_RGU_MANEUVER_STATE:
                     if (plen >= 1) st->maneuver_state = pay[0];
                     break;
-                case IAP2_RGU_CURRENT_ROAD_NAME:
-                    safe_copy_utf8(st->current_road, sizeof(st->current_road), pay, plen);
+                case IAP2_RGU_CURRENT_ROAD_NAME: {
+                    char tmp_road[HUD_STR_MAX];
+                    char clean_road[HUD_STR_MAX];
+                    safe_copy_utf8(tmp_road, sizeof(tmp_road), pay, plen);
+                    sanitize_street_text(clean_road, sizeof(clean_road), tmp_road, 64);
+                    if (clean_road[0] != '\0') {
+                        snprintf(st->current_road, sizeof(st->current_road), "%s", clean_road);
+                        saw_cur_road = 1;
+                    }
                     break;
-                case IAP2_RGU_DESTINATION_NAME:
-                    safe_copy_utf8(st->dest_name, sizeof(st->dest_name), pay, plen);
+                }
+                case IAP2_RGU_DESTINATION_NAME: {
+                    char tmp_dest[HUD_STR_MAX];
+                    char clean_dest[HUD_STR_MAX];
+                    safe_copy_utf8(tmp_dest, sizeof(tmp_dest), pay, plen);
+                    sanitize_street_text(clean_dest, sizeof(clean_dest), tmp_dest, 64);
+                    if (clean_dest[0] != '\0') {
+                        snprintf(st->dest_name, sizeof(st->dest_name), "%s", clean_dest);
+                        saw_dest = 1;
+                    }
                     break;
+                }
                 case IAP2_RGU_DIST_REMAINING:
                     if (plen >= 4) st->dist_rem_m = iap2_be32(pay);
                     break;
@@ -242,6 +338,7 @@ int rgd_state_ingest(RgdState *st, const uint8_t *buf, size_t len, uint64_t now_
                     break;
                 case IAP2_RGU_SOURCE_NAME:
                     safe_copy_utf8(st->source_name, sizeof(st->source_name), pay, plen);
+                    saw_source = 1;
                     break;
                 case IAP2_RGU_SOURCE_SUPPORTS_RGD:
                     if (plen >= 1) {
@@ -253,6 +350,27 @@ int rgd_state_ingest(RgdState *st, const uint8_t *buf, size_t len, uint64_t now_
                     break;
             }
             pos += tlen;
+        }
+
+        /* Clear stale maneuver/lane caches when switching nav app (e.g. Apple <-> Amap) or starting a shorter route */
+        if (saw_source && prev_source[0] != '\0' && st->source_name[0] != '\0' &&
+            strcmp(prev_source, st->source_name) != 0) {
+            memset(st->maneuvers, 0, sizeof(st->maneuvers));
+            memset(st->lane_events, 0, sizeof(st->lane_events));
+            if (!saw_cur_road) st->current_road[0] = '\0';
+            if (!saw_dest) st->dest_name[0] = '\0';
+        } else if ((st->man_count > 0 && prev_man_count > st->man_count) ||
+                   (st->has_man_current && st->man_current_idx == 0 && prev_man_idx != 0xFFFF && prev_man_idx > 1)) {
+            for (int i = 0; i < HUD_MAX_MANEUVERS; i++) {
+                if (!st->maneuvers[i].valid) continue;
+                if ((st->man_count > 0 && st->maneuvers[i].index >= st->man_count) ||
+                    (st->has_man_current && st->man_current_idx == 0 && prev_man_idx > 1 && st->maneuvers[i].index > 0)) {
+                    memset(&st->maneuvers[i], 0, sizeof(st->maneuvers[i]));
+                }
+            }
+            if (st->has_man_current && st->man_current_idx == 0 && prev_man_idx > 1) {
+                memset(st->lane_events, 0, sizeof(st->lane_events));
+            }
         }
 
         if (saw_lane_idx) {
@@ -765,15 +883,15 @@ static int is_roundabout_maneuver(const RgdManeuver *man) {
     return man->junction_type == 1 && man->type != 0 && man->type != 5;
 }
 
-static void render_guiding_icon(const RgdManeuver *man, int is_arrived,
-                                uint16_t w, uint16_t h,
-                                HudPolygonCmd *polys, uint8_t *cnt) {
-    *cnt = 0;
-    float sx = (float)w / 120.0f;
-    float sy = (float)h / 72.0f;
+static void render_guiding_icon_box(const RgdManeuver *man, int is_arrived,
+                                    uint16_t w, uint16_t h,
+                                    float box_x, float box_y, float box_w, float box_h,
+                                    HudPolygonCmd *polys, uint8_t *cnt) {
+    float sx = box_w / 120.0f;
+    float sy = box_h / 72.0f;
     float s = (sx < sy) ? sx : sy;
-    float ox = ((float)w - 120.0f * s) * 0.5f;
-    float oy = ((float)h - 72.0f * s) * 0.5f;
+    float ox = box_x + (box_w - 120.0f * s) * 0.5f;
+    float oy = box_y + (box_h - 72.0f * s) * 0.5f;
 
     #define X(v) (ox + (v) * s)
     #define Y(v) (oy + (v) * s)
@@ -930,6 +1048,7 @@ static void render_guiding_icon(const RgdManeuver *man, int is_arrived,
     /* 1. Proportional rounded-cap dimmed background stubs for other roads at the junction */
     int has_bg = 0;
     int has_forward = 0;
+    float fwd_cap = (box_y > 0.0f && abs_deg >= 115) ? 15.5f : 19.5f;
     for (int i = 0; i < man->junction_angle_count; i++) {
         int d = man->junction_angles[i];
         if (d == 0) has_forward = 1;
@@ -937,6 +1056,7 @@ static void render_guiding_icon(const RgdManeuver *man, int is_arrived,
         has_bg = 1;
         float rad = (float)d * ((float)M_PI / 180.0f);
         float bg_len = (abs(d) <= 45) ? 19.5f : 20.5f;
+        if (abs(d) <= 15 && bg_len > fwd_cap) bg_len = fwd_cap;
         add_round_seg(polys, cnt, w, h, HUD_COLOR_DIM,
                       X(jx), Y(jy),
                       X(jx + sinf(rad) * bg_len), Y(jy - cosf(rad) * bg_len),
@@ -944,7 +1064,7 @@ static void render_guiding_icon(const RgdManeuver *man, int is_arrived,
     }
     if ((man->type == 8 || man->type == 22 || man->type == 23) && !has_forward) {
         has_bg = 1;
-        add_round_seg(polys, cnt, w, h, HUD_COLOR_DIM, X(jx), Y(jy), X(jx), Y(jy - 19.5f), 6.0f * s, 1, 1);
+        add_round_seg(polys, cnt, w, h, HUD_COLOR_DIM, X(jx), Y(jy), X(jx), Y(jy - fwd_cap), 6.0f * s, 1, 1);
     }
     if (has_bg) {
         add_round_seg(polys, cnt, w, h, HUD_COLOR_DIM, X(jx), Y(62), X(jx), Y(jy), 6.0f * s, 1, 1);
@@ -1043,22 +1163,24 @@ static void add_lane_arrowhead(HudPolygonCmd *arr, uint8_t *cnt,
 
 static void draw_lane_branch(HudPolygonCmd *polys, uint8_t *cnt,
                              uint16_t w, uint16_t h,
-                             float cx, float y_bot, float h_scale,
+                             float cx, float oy, float y_bot,
+                             float h_scale, float x_scale,
                              int16_t angle, uint8_t color, uint8_t lw,
                              float stem_thick, int draw_entry_stem) {
     int abs_a = abs((int)angle);
+    float b_scale = (x_scale < h_scale) ? x_scale : h_scale;
     float ah_len   = 3.8f * h_scale;
-    float ah_hw    = 2.9f * h_scale;
+    float ah_hw    = 2.9f * b_scale;
     float ah_notch = 1.0f * h_scale;
 
     if (abs_a < 15) {
         /* Straight lane arrow: exact integer-aligned vertical stem + symmetric notched chevron */
-        float y_top = 4.0f * h_scale;
-        float y_tip = 2.0f * h_scale;
+        float y_top = oy + 4.0f * h_scale;
+        float y_tip = oy + 2.0f * h_scale;
         if (draw_entry_stem) {
             add_round_seg(polys, cnt, w, h, color, cx, y_bot, cx, y_top, stem_thick, 1, 0);
         } else {
-            add_round_seg(polys, cnt, w, h, color, cx, 10.0f * h_scale, cx, y_top, stem_thick, 1, 0);
+            add_round_seg(polys, cnt, w, h, color, cx, oy + 10.0f * h_scale, cx, y_top, stem_thick, 1, 0);
         }
         add_lane_arrowhead(polys, cnt, w, h, color, cx, y_tip, 0.0f, ah_len, ah_hw, ah_notch);
         return;
@@ -1067,9 +1189,9 @@ static void draw_lane_branch(HudPolygonCmd *polys, uint8_t *cnt,
     if (abs_a >= 160) {
         /* U-Turn lane arrow using 0x021E 180-deg top semicircle (integer center & radius) */
         float side = (angle > 0) ? 1.0f : -1.0f;
-        float r_px = roundf(3.5f * h_scale);
+        float r_px = roundf(3.5f * b_scale);
         if (r_px < 3.0f) r_px = 3.0f;
-        float arc_cy = roundf(6.0f * h_scale);
+        float arc_cy = roundf(oy + 6.0f * h_scale);
         float arc_cx = roundf(cx + side * r_px);
         float ix = arc_cx - side * r_px;
         float ex = arc_cx + side * r_px;
@@ -1080,9 +1202,9 @@ static void draw_lane_branch(HudPolygonCmd *polys, uint8_t *cnt,
                    arc_cx, arc_cy, r_px,
                    screen_deg_to_hud_01deg(90.0f),
                    screen_deg_to_hud_01deg(-90.0f));
-        add_round_seg(polys, cnt, w, h, color, ex, arc_cy, ex, 11.0f * h_scale, stem_thick, 0, 0);
-        add_lane_arrowhead(polys, cnt, w, h, color, ex, 13.0f * h_scale, 180.0f,
-                           3.4f * h_scale, 2.7f * h_scale, 0.9f * h_scale);
+        add_round_seg(polys, cnt, w, h, color, ex, arc_cy, ex, oy + 11.0f * h_scale, stem_thick, 0, 0);
+        add_lane_arrowhead(polys, cnt, w, h, color, ex, oy + 13.0f * h_scale, 180.0f,
+                           3.4f * h_scale, 2.7f * b_scale, 0.9f * h_scale);
         return;
     }
 
@@ -1092,12 +1214,12 @@ static void draw_lane_branch(HudPolygonCmd *polys, uint8_t *cnt,
     float ux = sinf(rad), uy = -cosf(rad);
     float abs_rad = (float)abs_a * ((float)M_PI / 180.0f);
 
-    float desired_R = (abs_a <= 55) ? 6.0f * h_scale : (abs_a <= 105) ? 4.0f * h_scale : 3.0f * h_scale;
+    float desired_R = (abs_a <= 55) ? 6.0f * b_scale : (abs_a <= 105) ? 4.0f * b_scale : 3.0f * b_scale;
     float r_int = roundf(desired_R);
     if (r_int < 2.0f) r_int = 2.0f;
 
-    /* Integer arc center: p0y chosen so top of arc stays clean inside [2..15] */
-    float p0y_int = roundf((abs_a <= 55) ? 11.0f * h_scale : (abs_a <= 105) ? 10.0f * h_scale : 11.0f * h_scale);
+    /* Integer arc center: p0y chosen so top of arc stays clean inside box */
+    float p0y_int = roundf(oy + ((abs_a <= 55) ? 11.0f * h_scale : (abs_a <= 105) ? 10.0f * h_scale : 11.0f * h_scale));
     float fc_x = roundf(cx + side * r_int);
     float fc_y = p0y_int;
     float sx = fc_x - side * r_int; /* exact tangent start X on integer grid */
@@ -1121,9 +1243,9 @@ static void draw_lane_branch(HudPolygonCmd *polys, uint8_t *cnt,
     float ex = fc_x - side * r_int * cosf(abs_rad);
     float ey = fc_y - r_int * sinf(abs_rad);
 
-    float neck_len = (abs_a <= 55) ? 4.4f * h_scale : (abs_a <= 105) ? 4.8f * h_scale : 2.8f * h_scale;
-    float tip_x = ex + ux * (neck_len + 2.0f * h_scale);
-    float tip_y = ey + uy * (neck_len + 2.0f * h_scale);
+    float neck_len = (abs_a <= 55) ? 4.4f * b_scale : (abs_a <= 105) ? 4.8f * b_scale : 2.8f * b_scale;
+    float tip_x = ex + ux * (neck_len + 2.0f * b_scale);
+    float tip_y = ey + uy * (neck_len + 2.0f * b_scale);
     /* Start exit stem 0.4px inside the arc so integer rounding never leaves a gap */
     add_round_seg(polys, cnt, w, h, color,
                   ex - ux * 0.4f, ey - uy * 0.4f,
@@ -1137,25 +1259,28 @@ static void add_lane_ellipsis(HudPolygonCmd *polys, uint8_t *cnt,
                               uint16_t w, uint16_t h,
                               float cx_start, float step_x, float cy, float h_scale) {
     /* BMW/MINI factory LaneGuidance style: 3 0x021E filled dots when lanes overflow */
+    float r_dot = (h_scale > 1.3f) ? 1.4f : 1.0f * h_scale;
     for (int d = 0; d < 3; d++) {
         add_circle(polys, cnt, w, h, HUD_COLOR_DIM, 1, HUD_CIRCLE_FILLED,
-                   cx_start + (float)d * step_x, cy, 1.0f * h_scale, 0, 3599);
+                   cx_start + (float)d * step_x, cy, r_dot, 0, 3599);
     }
 }
 
-static void render_lane_guidance(const RgdLaneEvent *le, uint16_t w, uint16_t h,
-                                 HudPolygonCmd *polys, uint8_t *cnt) {
-    *cnt = 0;
+static void render_lane_guidance_box(const RgdLaneEvent *le, uint16_t w, uint16_t h,
+                                     float box_x, float box_y, float box_w, float box_h,
+                                     HudPolygonCmd *polys, uint8_t *cnt) {
     if (!le || le->lane_count == 0) return;
 
     int total_n = le->lane_count;
     if (total_n > HUD_MAX_LANES) total_n = HUD_MAX_LANES;
-    float h_scale = (float)h / 17.0f;
+    float h_scale = box_h / 17.0f;
 
-    /* Show up to 7 lanes directly; if > 7, focus a 6-lane window around recommended lanes + ... dots */
+    /* Compact width (120px inside GuidingIcon) fits up to 5 lanes directly, or 4 crisp lanes when truncated with ellipsis */
+    int max_direct = (box_w < 150.0f) ? 5 : 7;
+    int win_lanes  = (box_w < 150.0f) ? 4 : 6;
     int win_start = 0;
     int n = total_n;
-    if (total_n > 7) {
+    if (total_n > max_direct) {
         int good_min = -1, good_max = -1;
         for (int i = 0; i < total_n; i++) {
             if (le->lanes[i].status >= 1) {
@@ -1163,7 +1288,7 @@ static void render_lane_guidance(const RgdLaneEvent *le, uint16_t w, uint16_t h,
                 good_max = i;
             }
         }
-        n = 6;
+        n = win_lanes;
         if (good_min >= 0) {
             int center = (good_min + good_max) / 2;
             win_start = center - n / 2;
@@ -1174,19 +1299,26 @@ static void render_lane_guidance(const RgdLaneEvent *le, uint16_t w, uint16_t h,
     int trunc_left  = (win_start > 0);
     int trunc_right = (win_start + n < total_n);
 
-    float avail_w = (float)w - (trunc_left ? 16.0f : 0.0f) - (trunc_right ? 16.0f : 0.0f);
+    float ell_pad = (box_w < 150.0f) ? 10.0f : 16.0f;
+    float ell_step = (box_w < 150.0f) ? 2.5f : 3.5f;
+    float avail_w = box_w - (trunc_left ? ell_pad : 0.0f) - (trunc_right ? ell_pad : 0.0f);
     /* Keep slot_w an even integer so all lane centers cx fall on exact integer pixels */
-    float slot_w = (trunc_left || trunc_right) ? 24.0f * h_scale : 26.0f * h_scale;
+    float max_slot = (box_w < 150.0f) ? 34.0f : ((trunc_left || trunc_right) ? 24.0f * h_scale : 26.0f * h_scale);
+    float slot_w = max_slot;
     if (slot_w * (float)n > avail_w) slot_w = floorf((avail_w / (float)n) * 0.5f) * 2.0f;
     if (slot_w < 16.0f) slot_w = 16.0f;
 
+    float x_scale = slot_w / 32.0f;
+    if (x_scale > h_scale) x_scale = h_scale;
+
     float total_w = slot_w * (float)n;
-    float left_pad = trunc_left ? 16.0f : 0.0f;
+    float left_pad = box_x + (trunc_left ? ell_pad : 0.0f);
     float start_x = roundf(left_pad + (avail_w - total_w) * 0.5f);
-    float y_bot = roundf((float)h - 1.5f * h_scale);
+    float y_bot = roundf(box_y + box_h - 1.5f * h_scale);
 
     if (trunc_left) {
-        add_lane_ellipsis(polys, cnt, w, h, start_x - 12.0f, 3.5f, 8.5f * h_scale, h_scale);
+        add_lane_ellipsis(polys, cnt, w, h, start_x - ell_pad + 2.0f, ell_step,
+                          box_y + 8.5f * h_scale, h_scale);
     }
 
     for (int i = 0; i < n; i++) {
@@ -1199,9 +1331,10 @@ static void render_lane_guidance(const RgdLaneEvent *le, uint16_t w, uint16_t h,
         else if (ln->angle_count > 0) hi = ln->angles[0];
 
         uint8_t base_color = is_good ? HUD_COLOR_WHITE : HUD_COLOR_DIM;
-        /* Exact integer-matched stroke width (lw = 2) so 0x021E arcs and stems join flush */
+        /* Exact integer-matched stroke width so 0x021E arcs and stems join flush */
         uint8_t lw = (uint8_t)lroundf(2.0f * h_scale);
         if (lw < 2) lw = 2;
+        if (lw > 3 && slot_w <= 22.0f) lw = 3;
         float stem_thick = (float)lw;
 
         int drew_any = 0;
@@ -1214,29 +1347,34 @@ static void render_lane_guidance(const RgdLaneEvent *le, uint16_t w, uint16_t h,
             }
             /* Draw full dim entry stem for non-good lanes (handles multi-turn e.g. -45 + 90 cleanly) */
             int draw_stem = !is_good;
-            draw_lane_branch(polys, cnt, w, h, cx, y_bot, h_scale, a, HUD_COLOR_DIM, lw, stem_thick, draw_stem);
+            draw_lane_branch(polys, cnt, w, h, cx, box_y, y_bot, h_scale, x_scale,
+                             a, HUD_COLOR_DIM, lw, stem_thick, draw_stem);
             drew_any = 1;
         }
         if (is_good && valid_angle(hi)) {
-            draw_lane_branch(polys, cnt, w, h, cx, y_bot, h_scale, hi, HUD_COLOR_WHITE, lw, stem_thick, 1);
+            draw_lane_branch(polys, cnt, w, h, cx, box_y, y_bot, h_scale, x_scale,
+                             hi, HUD_COLOR_WHITE, lw, stem_thick, 1);
             drew_any = 1;
             drew_hi = 1;
         }
         if (!drew_any && !drew_hi) {
             /* Fallback straight arrow if phone sent lane slot without angles */
-            draw_lane_branch(polys, cnt, w, h, cx, y_bot, h_scale, 0, base_color, lw, stem_thick, 1);
+            draw_lane_branch(polys, cnt, w, h, cx, box_y, y_bot, h_scale, x_scale,
+                             0, base_color, lw, stem_thick, 1);
         }
 
         /* Crisp 2-dash highway lane divider between lanes */
         if (i + 1 < n) {
             float sx = start_x + (float)(i + 1) * slot_w;
-            add_thick_seg(polys, cnt, w, h, HUD_COLOR_DIM, sx, y_bot, sx, 11.5f * h_scale, 1.2f * h_scale);
-            add_thick_seg(polys, cnt, w, h, HUD_COLOR_DIM, sx, 6.5f * h_scale, sx, 2.5f * h_scale, 1.2f * h_scale);
+            float div_w = (h_scale > 1.3f) ? 1.5f : 1.2f * h_scale;
+            add_thick_seg(polys, cnt, w, h, HUD_COLOR_DIM, sx, y_bot, sx, box_y + 11.5f * h_scale, div_w);
+            add_thick_seg(polys, cnt, w, h, HUD_COLOR_DIM, sx, box_y + 6.5f * h_scale, sx, box_y + 2.5f * h_scale, div_w);
         }
     }
 
     if (trunc_right) {
-        add_lane_ellipsis(polys, cnt, w, h, start_x + total_w + 5.0f, 3.5f, 8.5f * h_scale, h_scale);
+        add_lane_ellipsis(polys, cnt, w, h, start_x + total_w + 3.0f, ell_step,
+                          box_y + 8.5f * h_scale, h_scale);
     }
 }
 
@@ -1247,8 +1385,8 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
     memset(out, 0, sizeof(*out));
     if (!icon_w) icon_w = 120;
     if (!icon_h) icon_h = 72;
-    if (!lane_w) lane_w = 184;
-    if (!lane_h) lane_h = 17;
+    (void)lane_w;
+    (void)lane_h;
 
     if (!rgd_state_should_show(st, now_ms)) {
         out->visible = 0;
@@ -1260,7 +1398,9 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
     format_distance(st, out->dist_text, sizeof(out->dist_text), out->unit_text, sizeof(out->unit_text));
 
     const RgdManeuver *man = st->has_man_current ? find_maneuver(st, st->man_current_idx) : NULL;
-    if (!man && st->man_count > 0 && st->route_state != 2) man = find_maneuver(st, 0);
+    if (!man && st->man_count > 0 && st->route_state != 2) {
+        man = find_nearest_maneuver(st, st->has_man_current ? st->man_current_idx : 0);
+    }
 
     int is_arrived_state = (st->route_state == 2);
     int is_arrival_man = man && (man->type == 10 || man->type == 12 ||
@@ -1269,27 +1409,29 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
         man = NULL;
     }
 
+    const char *raw_street = "";
     if (is_arrived_state || is_arrival_man) {
         if (st->dest_name[0] != '\0') {
-            snprintf(out->street_text, sizeof(out->street_text), "%s", st->dest_name);
+            raw_street = st->dest_name;
         } else if (man && man->desc[0] != '\0') {
-            snprintf(out->street_text, sizeof(out->street_text), "%s", man->desc);
+            raw_street = man->desc;
         } else if (man && man->after_road[0] != '\0') {
-            snprintf(out->street_text, sizeof(out->street_text), "%s", man->after_road);
+            raw_street = man->after_road;
         } else if (st->current_road[0] != '\0') {
-            snprintf(out->street_text, sizeof(out->street_text), "%s", st->current_road);
+            raw_street = st->current_road;
         }
     } else if (man && man->after_road[0] != '\0') {
-        snprintf(out->street_text, sizeof(out->street_text), "%s", man->after_road);
+        raw_street = man->after_road;
     } else if (st->current_road[0] != '\0') {
-        snprintf(out->street_text, sizeof(out->street_text), "%s", st->current_road);
+        raw_street = st->current_road;
     } else if (man && man->desc[0] != '\0') {
-        snprintf(out->street_text, sizeof(out->street_text), "%s", man->desc);
+        raw_street = man->desc;
     } else if (st->dest_name[0] != '\0') {
-        snprintf(out->street_text, sizeof(out->street_text), "%s", st->dest_name);
+        raw_street = st->dest_name;
     }
-
-    render_guiding_icon(man, is_arrived_state, icon_w, icon_h, out->icon_polys, &out->icon_poly_count);
+    sanitize_street_text(out->street_text, sizeof(out->street_text), raw_street, 24);
+    out->man_type = man ? man->type : 0;
+    out->exit_angle = man ? man->exit_angle : 1000;
 
     const RgdLaneEvent *le = NULL;
     if (!is_arrived_state) {
@@ -1303,24 +1445,46 @@ void hud_render_build_frame(const RgdState *st, uint64_t now_ms,
             }
         }
     }
-    if (le && le->lane_count > 0) {
+
+    out->icon_poly_count = 0;
+    out->lane_poly_count = 0;
+    if (le && le->lane_count > 0 && icon_h >= 54) {
+        /* Composite layout inside GuidingIcon (120x72):
+         * - Top 27px aligned horizontally with Distance digits: enlarged LaneGuidance (~1.6x taller)
+         * - Bottom 45px: scaled-down (~62.5%) & lowered maneuver arrow */
+        float lane_band_h = 27.0f;
         out->lane_visible = 1;
-        render_lane_guidance(le, lane_w, lane_h, out->lane_polys, &out->lane_poly_count);
+        render_guiding_icon_box(man, is_arrived_state, icon_w, icon_h,
+                                0.0f, lane_band_h, (float)icon_w, (float)icon_h - lane_band_h,
+                                out->icon_polys, &out->icon_poly_count);
+        render_lane_guidance_box(le, icon_w, icon_h,
+                                 0.0f, 0.0f, (float)icon_w, lane_band_h,
+                                 out->icon_polys, &out->icon_poly_count);
     } else {
         out->lane_visible = 0;
-        out->lane_poly_count = 0;
+        render_guiding_icon_box(man, is_arrived_state, icon_w, icon_h,
+                                0.0f, 0.0f, (float)icon_w, (float)icon_h,
+                                out->icon_polys, &out->icon_poly_count);
     }
+
+    uint32_t hi = 2166136261u;
+    hi = fnv1a_update(hi, &out->icon_poly_count, 1);
+    hi = fnv1a_update(hi, out->icon_polys, out->icon_poly_count * sizeof(HudPolygonCmd));
+    out->icon_hash = hi ? hi : 1u;
+
+    uint32_t hl = 2166136261u;
+    hl = fnv1a_update(hl, &out->lane_visible, 1);
+    hl = fnv1a_update(hl, &out->lane_poly_count, 1);
+    hl = fnv1a_update(hl, out->lane_polys, out->lane_poly_count * sizeof(HudPolygonCmd));
+    out->lane_hash = hl ? hl : 1u;
 
     uint32_t h = 2166136261u;
     h = fnv1a_update(h, &out->visible, 1);
-    h = fnv1a_update(h, &out->lane_visible, 1);
     h = fnv1a_update(h, out->dist_text, strlen(out->dist_text));
     h = fnv1a_update(h, out->unit_text, strlen(out->unit_text));
     h = fnv1a_update(h, out->street_text, strlen(out->street_text));
-    h = fnv1a_update(h, &out->icon_poly_count, 1);
-    h = fnv1a_update(h, out->icon_polys, out->icon_poly_count * sizeof(HudPolygonCmd));
-    h = fnv1a_update(h, &out->lane_poly_count, 1);
-    h = fnv1a_update(h, out->lane_polys, out->lane_poly_count * sizeof(HudPolygonCmd));
+    h = fnv1a_update(h, &out->icon_hash, sizeof(out->icon_hash));
+    h = fnv1a_update(h, &out->lane_hash, sizeof(out->lane_hash));
     out->content_hash = h ? h : 1u;
 }
 

@@ -95,10 +95,11 @@ hud-port/
 │   ├── carplay_shim.c                # Non-blocking LD_PRELOAD iAP2 hook for CARPLAY
 │   ├── hud_bridge.c                  # Main MOST/MHP session daemon, keepalive & diff renderer
 │   ├── hud_render.c                  # iAP2 state machine, hardware arcs, polygons and UTF-16BE text
-│   ├── hud_probe.c                   # Read-only MOST 0x82/0x00 probe & 8s standalone draw test
+│   ├── hud_probe.c                   # Read-only MOST 0x82/0x00 probe, 8s draw test & --stream-logs
 │   └── rgd_listen.c                  # Live /tmp/carplay_rgd.sock iAP2 decoder (--redact supported)
 ├── tests/
-│   └── test_hud_render.c             # Host-side unit tests (-Wall -Wextra -Werror)
+│   ├── test_hud_render.c             # Host-side unit tests for renderer & iAP2 state (-Wall -Wextra -Werror)
+│   └── test_hud_bridge.c             # Host-side scheduler/preemption tests with fake clock
 └── systemd/
     ├── hud-bridge.service            # Standalone systemd unit for RAM-only (/tmp) testing
     ├── hud-bridge-persist.service    # Persistent systemd unit (/opt/hud-port)
@@ -133,24 +134,25 @@ A pure-C state machine generates maneuver and lane graphics from navigation data
   - **U-turns**: two straight stems meet a 180° `0x021E` upper arc. Left and right U-turns mirror the stems; the arc runs across the top from 3 to 9 o’clock in both cases.
   - **Roundabouts**: the grey full ring and unused exits are drawn first, then the white entry stem, selected arc, exit stem and open chevron. `ExitAngle` selects the exit; `DrivingSide` selects which way around the ring to draw.
   - **Highway Lane Changes (`52/53`) & Destination Arrival (`10/12/24/25/27` / `route_state=2`)**: dual-arc `0x021E HUD_CIRCLE_ARC` S-curves for smooth lateral transitions, paired with OEM `GI: DestinationMan` styling (`0x021E HUD_CIRCLE_FILLED` dot + upward arrow).
-- **`1.LaneGuidance` (`184×17`)**:
+- **Lane guidance (composited in top `27px` of `1.GuidingIcon`)**:
   - Parses `0x5204` lanes (`position`, `status` 0/1/2, multiple `angles[]`, `highlighted_angle`) with fallback rendering if `0x0012 lane_guidance_showing` is omitted.
-  - This version uses a separate lane canvas. Up to 7 lanes fit directly; with 8 lanes it shows a 6-lane window around usable or preferred lanes and marks omitted lanes with dots on either side.
-- **MOST String Encoding (`hud_encode_most_string()`)**:
-  - Pure ASCII: `0x01` prefix + 8-bit bytes + `0x00`;
-  - CJK / non-ASCII: `0x00` prefix + **UTF-16 Big-Endian** + `0x0000` terminator (verified against `libvmostcpp.so.1.6.0` `writeMOSTString`).
+  - When lane guidance is active, enlarges the lane strip (~1.6× taller) into the top `27px` band of `1.GuidingIcon` (`120×72`) aligned horizontally with the distance readout, and scales/lowers the maneuver arrow into the bottom `45px` band; fits up to 5 lanes directly in the `120px` width or a 4-lane window around usable/preferred lanes with `0x021E` ellipsis dots.
+- **MOST String Encoding & Sanitization**:
+  - `sanitize_street_text()` strips non-BMP emoji, collapses newlines/control chars, and caps strings at 24 characters; ignores empty road/destination delta packets and clears stale maneuver/lane caches when switching nav apps (`Apple Maps <-> Amap`) or starting a shorter route.
+  - `hud_encode_most_string()`: `0x01` + 8-bit bytes + `0x00` for pure ASCII; `0x00` + **UTF-16 Big-Endian** + `0x0000` for CJK / non-ASCII (verified against `libvmostcpp.so.1.6.0` `writeMOSTString`).
 
 #### 3. [`src/hud_bridge.c`](src/hud_bridge.c) → `hud_bridge`
-- Connects to `/var/run/vmost_sockstream` via `vmostConnect(..., use_glib_mainloop=0)` (`poll()`-driven) and binds `/tmp/carplay_rgd.sock` (`chmod 0666` for UID `1081`).
+- Connects to `/var/run/vmost_sockstream` via `vmostConnect(..., use_glib_mainloop=0)` (`poll()`-driven) and binds `/tmp/carplay_rgd.sock` (`chmod 0666` for UID `1081`), plus `/tmp/hud_log.sock` and `/tmp/hud_log_ingest.sock` (64 KB ring buffer) for live log streaming via `hud_probe --stream-logs`.
 - Opens an MHP session (`0xF1/0x05/0x000C`) and creates `TopFrame` (`0x08`), `Distance`/`Unit`/`ComingStreet` (`0x03`), `1.GuidingIcon`/`2.GuidingIcon` (`0x04`), and `1.LaneGuidance`/`2.LaneGuidance` (`0x04`) on `0x82/0x00`.
-- Uses `FNV-1a content_hash` diffing + **double-buffered `SwitchVisibility` (`0x020E`)**.
-- **Long-Route Keepalive & Factory Yield**:
-  - Every **15 seconds** while active and visually unchanged (e.g., long straight highway stretches), re-asserts `SetVisibility(TopFrame, 1)` + active icon visibility and flushes MHP so `HUDTerminal` cannot silently time out or stay hidden after cluster popups;
-  - A HUD `Error` or `ErrorAck` releases the session and pauses retries for five seconds to give factory navigation room. The reply itself does not identify a particular OEM alert.
+- **Split-Hash Diff Rendering**: Splits `icon_hash` and `lane_hash` from `content_hash` so routine distance countdown ticks update only `Distance`/`Unit` text without re-uploading or flickering the `1.GuidingIcon` vector canvas.
+- **Long-Route Keepalive & OEM Yield Recovery**:
+  - Re-asserts full frame visibility every **12 seconds** when idle/unchanged so `HUDTerminal` cannot silently time out;
+  - Monitors external `CREATE_INSTANCE (0x0200)`, `SET_VISIBILITY Status (0x0204)`, and 1 Hz `0x0205` (`IsVisible`) polling: yields while OEM overlays are active, and if `0x0205` is unanswered by the head unit, clears `oem_preempted` after the 15s `[HUD_PROBE]` gentle restore so startup `CREATE` bursts do not lock normal navigation into 15s updates.
+  - A HUD `Error` or `ErrorAck` releases the session and pauses retries for five seconds to give factory navigation room.
   - `--test-lanes` displays a test frame for eight seconds, then releases the session. In normal guidance mode, `[RGD]` logs state changes and packet counts without street names.
 
 #### 4. [`src/hud_probe.c`](src/hud_probe.c) & [`src/rgd_listen.c`](src/rgd_listen.c)
-- `hud_probe`: diagnostic tool for inspecting MOST own address, `MPR`, registered `0x82/0x00` device address (`--status` / `--probe-read` / `--test-draw`).
+- `hud_probe`: diagnostic tool for inspecting MOST own address, `MPR`, registered `0x82/0x00` device address (`--status` / `--probe-read` / `--test-draw`), and streaming live bridge/shim logs (`--stream-logs`).
 - `rgd_listen`: standalone decoder for `/tmp/carplay_rgd.sock` (`--redact` hides street and destination names). It binds the same receive address as `hud_bridge`; do not run the two receivers together.
 
 ---
@@ -207,7 +209,18 @@ systemctl daemon-reload && systemctl start hud-bridge.service && systemctl resta
 
 ---
 
-## 9. Copyright & Noncommercial License
+## 9. Release History & Changelog
+
+| Version / Commit | Key Improvements & Fixes |
+|---|---|
+| **`v0.13.16`** (Current) | • **Composite Lane + Arrow Layout**: Enlarged `0x5204` lane guidance (~1.6× taller) into the top `27px` band of `1.GuidingIcon` (`120×72`) aligned with the distance readout, and scaled/lowered the maneuver arrow into the bottom `45px`; expanded `HUD_MAX_POLYS` to `96`.<br>• **Text Sanitization & Nav-Source Switching**: Added `sanitize_street_text()` (strips non-BMP emoji, collapses newlines, caps at 24 chars), preserved cached names across empty delta updates, cleared stale maneuver/lane caches when switching nav apps (`Apple Maps <-> Amap`) or shortening routes, and added nearest-maneuver fallback.<br>• **Split-Hash Diff Rendering**: Separated `icon_hash`/`lane_hash` from `content_hash` so routine distance countdown ticks update only text areas without flickering or re-uploading the vector canvas.<br>• **Live Log Streaming & Bounded Shim Fallback**: Added `/tmp/hud_log.sock` (64 KB ring buffer) and `hud_probe --stream-logs` in `hud_bridge`, plus non-blocking log datagrams with a 32 KB bounded file fallback in `carplay-shim.so`.<br>• **OEM Yield Recovery & Clock-Skew Guard**: Fixed `uint64_t` underflow when `EXTERNAL CREATE` arrives during `vmostProcessMessages()`, and cleared `oem_preempted` after the 15s `[HUD_PROBE]` gentle restore when `0x0205` (`IsVisible`) receives no reply—preventing startup bursts from locking normal 1 Hz guidance into 15s updates; added `tests/test_hud_bridge.c`.<br>• *Open validation item*: OEM map speed-camera popup detection and priority across different head-unit trigger paths remain to be confirmed in upcoming road tests. |
+| **`d2d6598` / `ec7ee08`** | • Aligned `0x021E` circle/arc coordinate mapping strictly with EntryNav2's `0 = 3 o'clock, counter-clockwise` (`0.1°`) model across turns, U-turns, and roundabouts, with regression tests.<br>• Restored full bilingual architecture and module reference documentation. |
+| **`4a1b063` / `dd0264b`** | • Added native `0x021E` hardware circles/arcs, roundabout base rings, `DestinationMan`-style arrival markers, and dual-arc S-curves for highway lane changes.<br>• Added `docs/hud_render_showcase.png` rasterized vector overview and real-car cockpit photos. |
+| **`7e22fad` ~ `8671c7e`** | • Initial core port (`v0.13.5`): non-blocking `carplay-shim.so`, MHP/MOST `hud_bridge` with double-buffered rendering and UTF-16BE CJK support, `systemd` RAM/persistent templates, and PolyForm Noncommercial 1.0.0 license. |
+
+---
+
+## 10. Copyright & Noncommercial License
 
 - **Copyright**: `Copyright (c) 2026 cerary. All rights reserved.`
 - **Originality**: All pure-C source files in this repository are **original work written from scratch** by the author based on live vehicle captures and binary analysis, with zero third-party code or static image assets; `libvmostclient.so.1` and `libvmost.so.1` belong to your own head unit and are not distributed here.

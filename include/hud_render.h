@@ -13,7 +13,7 @@ extern "C" {
 #define HUD_MAX_LANES           8
 #define HUD_MAX_LANE_ANGLES     16
 #define HUD_MAX_JUNC_ANGLES     18
-#define HUD_MAX_POLYS           64
+#define HUD_MAX_POLYS           96
 #define HUD_MAX_POLY_PTS        64
 #define HUD_STR_MAX             128
 
@@ -130,6 +130,10 @@ typedef struct {
     HudPolygonCmd lane_polys[HUD_MAX_POLYS];
     uint8_t       lane_poly_count;
     uint32_t      content_hash;
+    uint32_t      icon_hash;
+    uint32_t      lane_hash;
+    uint8_t       man_type;
+    int16_t       exit_angle;
 } HudRenderFrame;
 
 void rgd_state_init(RgdState *st);

@@ -7,6 +7,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -23,6 +24,10 @@
 #include "hud_render.h"
 #include "iap2_rgd.h"
 #include "vmost_api.h"
+
+#define HUD_LOG_RING_CAP    (64 * 1024)
+#define HUD_LOCAL_FILE_CAP  (32 * 1024)
+#define HUD_LOG_MAX_CLIENTS 4
 
 /* Creation handles */
 enum {
@@ -41,7 +46,15 @@ static volatile sig_atomic_t g_running = 1;
 static volatile sig_atomic_t g_term_sig = 0;
 static const char * volatile g_stage = "init";
 static FILE *g_log_fp = NULL;
+static FILE *g_ev_fp = NULL;
 static int g_force_ascii = 0;
+
+static char   g_log_ring[HUD_LOG_RING_CAP];
+static size_t g_log_ring_head = 0;
+static size_t g_log_ring_len = 0;
+static int    g_log_stream_listen_fd = -1;
+static int    g_log_ingest_fd = -1;
+static int    g_log_clients[HUD_LOG_MAX_CLIENTS] = { -1, -1, -1, -1 };
 
 static uint16_t g_created_inst[H_MAX];
 static volatile int g_created_seen[H_MAX];
@@ -50,7 +63,9 @@ static volatile uint16_t g_queried_w = 0;
 static volatile uint16_t g_queried_h = 0;
 static volatile uint16_t g_queried_inst = 0;
 static volatile uint64_t g_factory_busy_until_ms = 0;
+static volatile int g_hud_opening = 0;
 static volatile int g_hud_error_seen = 0;
+static volatile int g_hud_err_streak = 0;
 
 static uint16_t g_icon_w = 120;
 static uint16_t g_icon_h = 72;
@@ -72,8 +87,23 @@ typedef struct {
     uint16_t icon_front;
     uint16_t lane_front;
     uint8_t  lane_was_visible;
+    int      is_vis_supported;
+    int      vis_poll_ever_replied;
+    int      vis_raw_logs;
+    int      frame_vis_known;
+    uint8_t  frame_vis;
+    int      icon_vis_known;
+    uint8_t  icon_vis;
+    int      oem_preempted;
+    int      need_full_restore;
+    uint64_t oem_preempt_since_ms;
+    uint64_t last_vis_poll_ms;
+    uint64_t last_refresh_ms;
     uint32_t last_hash;
+    uint32_t last_icon_hash;
+    uint32_t last_lane_hash;
     uint64_t last_keepalive_ms;
+    uint64_t last_vis_assert_ms;
     char     last_dist[32];
     char     last_unit[16];
     char     last_street[HUD_STR_MAX];
@@ -81,29 +111,158 @@ typedef struct {
 
 static HudSession g_hud;
 
+#ifdef HUD_BRIDGE_HOST_TEST
+static uint64_t g_test_now_ms = 0;
+static uint64_t now_ms(void) {
+    return g_test_now_ms;
+}
+#else
 static uint64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
+#endif
+
+static void log_ring_append(const char *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        g_log_ring[g_log_ring_head] = data[i];
+        g_log_ring_head = (g_log_ring_head + 1) % HUD_LOG_RING_CAP;
+        if (g_log_ring_len < HUD_LOG_RING_CAP) g_log_ring_len++;
+    }
+}
+
+static void log_client_send_best_effort(int fd, const char *data, size_t len, int idx) {
+    if (fd < 0 || !data || len == 0) return;
+    ssize_t rc = send(fd, data, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (rc < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        close(fd);
+        g_log_clients[idx] = -1;
+    }
+}
+
+static void log_stream_emit_raw(const char *line, size_t len) {
+    if (!line || len == 0) return;
+    log_ring_append(line, len);
+    for (int i = 0; i < HUD_LOG_MAX_CLIENTS; i++) {
+        if (g_log_clients[i] >= 0) {
+            log_client_send_best_effort(g_log_clients[i], line, len, i);
+        }
+    }
+}
+
+static void log_stream_emit(const char *tag, const char *msg) {
+    char buf[768];
+    int n = snprintf(buf, sizeof(buf), "%s %s\n", tag, msg ? msg : "");
+    if (n <= 0) return;
+    size_t len = (size_t)n;
+    if (len >= sizeof(buf)) {
+        len = sizeof(buf) - 1;
+        buf[len - 1] = '\n';
+    }
+    log_stream_emit_raw(buf, len);
+}
+
+static void log_stream_accept_clients(void) {
+    if (g_log_stream_listen_fd < 0) return;
+    for (;;) {
+        int cfd = accept(g_log_stream_listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        int flags = fcntl(cfd, F_GETFL, 0);
+        if (flags >= 0) fcntl(cfd, F_SETFL, flags | O_NONBLOCK);
+        int slot = -1;
+        for (int i = 0; i < HUD_LOG_MAX_CLIENTS; i++) {
+            if (g_log_clients[i] < 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            /* Evict oldest client slot 0 */
+            close(g_log_clients[0]);
+            g_log_clients[0] = -1;
+            slot = 0;
+        }
+        g_log_clients[slot] = cfd;
+        /* Replay in-memory ring buffer snapshot to newly attached phone client */
+        if (g_log_ring_len > 0) {
+            size_t start = (g_log_ring_head + HUD_LOG_RING_CAP - g_log_ring_len) % HUD_LOG_RING_CAP;
+            if (start + g_log_ring_len <= HUD_LOG_RING_CAP) {
+                log_client_send_best_effort(cfd, g_log_ring + start, g_log_ring_len, slot);
+            } else {
+                size_t first = HUD_LOG_RING_CAP - start;
+                log_client_send_best_effort(cfd, g_log_ring + start, first, slot);
+                if (g_log_clients[slot] >= 0) {
+                    log_client_send_best_effort(cfd, g_log_ring, g_log_ring_len - first, slot);
+                }
+            }
+        }
+    }
+}
+
+static void log_ingest_drain(void) {
+    if (g_log_ingest_fd < 0) return;
+    char buf[600];
+    for (int i = 0; i < 64; i++) {
+        ssize_t n = recv(g_log_ingest_fd, buf, sizeof(buf) - 1, MSG_DONTWAIT);
+        if (n <= 0) break;
+        buf[n] = '\0';
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+        if (n > 0) log_stream_emit("[SHIM]", buf);
+    }
+}
+
+static void bound_local_file(FILE *fp) {
+    if (!fp) return;
+    long pos = ftell(fp);
+    if (pos > HUD_LOCAL_FILE_CAP) {
+        rewind(fp);
+        if (ftruncate(fileno(fp), 0) != 0) { /* ignore */ }
+    }
+}
+
+static void event_log(const char *fmt, ...) {
+    uint64_t ms = now_ms();
+    char body[512];
+    int head = snprintf(body, sizeof(body), "[%llu.%03llu] ",
+                        (unsigned long long)(ms / 1000ULL), (unsigned long long)(ms % 1000ULL));
+    if (head < 0) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(body + head, sizeof(body) - (size_t)head, fmt, ap);
+    va_end(ap);
+    if (n < 0) return;
+
+    log_stream_emit("[EVENT]", body);
+
+    if (g_ev_fp) {
+        bound_local_file(g_ev_fp);
+        fprintf(g_ev_fp, "%s\n", body);
+        fflush(g_ev_fp);
+    }
+}
 
 static void bridge_log(const char *fmt, ...) {
     uint64_t ms = now_ms();
+    char body[512];
+    int head = snprintf(body, sizeof(body), "[%llu.%03llu] ",
+                        (unsigned long long)(ms / 1000ULL), (unsigned long long)(ms % 1000ULL));
+    if (head < 0) return;
     va_list ap;
     va_start(ap, fmt);
-    printf("[%llu.%03llu] ", (unsigned long long)(ms / 1000ULL), (unsigned long long)(ms % 1000ULL));
-    vprintf(fmt, ap);
-    putchar('\n');
-    fflush(stdout);
+    int n = vsnprintf(body + head, sizeof(body) - (size_t)head, fmt, ap);
     va_end(ap);
+    if (n < 0) return;
+
+    printf("%s\n", body);
+    fflush(stdout);
+
+    log_stream_emit("[BRIDGE]", body);
 
     if (g_log_fp) {
-        va_start(ap, fmt);
-        fprintf(g_log_fp, "[%llu.%03llu] ", (unsigned long long)(ms / 1000ULL), (unsigned long long)(ms % 1000ULL));
-        vfprintf(g_log_fp, fmt, ap);
-        fputc('\n', g_log_fp);
+        bound_local_file(g_log_fp);
+        fprintf(g_log_fp, "%s\n", body);
         fflush(g_log_fp);
-        va_end(ap);
     }
 }
 
@@ -141,6 +300,7 @@ static int is_our_handle(uint16_t h) {
 static void on_net_event(uint32_t net_event, void *user_data) {
     (void)user_data;
     bridge_log("[NET_EVENT] code=0x%08x", net_event);
+    event_log("[NET_EVENT] code=0x%08x", net_event);
 }
 
 static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
@@ -156,8 +316,36 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
 
     if (msg->fblock_id == HUD_FBLOCK_ID) {
         if (msg->op_type == VMOST_OP_ERROR || msg->op_type == 0x09) {
-            g_hud_error_seen = 1;
-            bridge_log("[HUD_ERR] func=0x%04x op=0x%02x len=%u", msg->func_id, msg->op_type, msg->data_len);
+            if (msg->func_id == HUD_FUNC_IS_VISIBLE) {
+                if (g_hud.is_vis_supported) {
+                    g_hud.is_vis_supported = 0;
+                    bridge_log("[HUD_VIS] IsVisible(0x0205) unsupported (op=0x%02x); disabling poll", msg->op_type);
+                    event_log("[HUD_VIS] IsVisible(0x0205) unsupported (op=0x%02x); disabling poll", msg->op_type);
+                }
+                return;
+            }
+            char hex[32];
+            size_t hpos = 0;
+            uint16_t ncopy = msg->data_len > 8 ? 8 : msg->data_len;
+            for (uint16_t i = 0; i < ncopy && hpos + 3 < sizeof(hex); i++) {
+                hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02x", msg->data ? msg->data[i] : 0);
+            }
+            if (hpos == 0) snprintf(hex, sizeof(hex), "-");
+            g_hud_err_streak++;
+            int is_fatal_func = (msg->func_id == HUD_FUNC_CREATE_INSTANCE ||
+                                 msg->func_id == HUD_FUNC_FRAME_ADD_ITEM ||
+                                 msg->func_id == HUD_FUNC_SET_VISIBILITY ||
+                                 msg->func_id == HUD_FUNC_SWITCH_VISIBILITY ||
+                                 msg->func_id == HUD_FUNC_RELEASE_INSTANCE ||
+                                 msg->func_id == HUD_FUNC_TERMINAL_INTERFACE);
+            if (is_fatal_func || g_hud_err_streak >= 3) {
+                g_hud_error_seen = 1;
+            }
+            bridge_log("[HUD_ERR] func=0x%04x op=0x%02x len=%u data=%s streak=%d",
+                       msg->func_id, msg->op_type, msg->data_len, hex, g_hud_err_streak);
+            event_log("[HUD_ERR] func=0x%04x op=0x%02x len=%u data=%s streak=%d street='%s' dist='%s'",
+                      msg->func_id, msg->op_type, msg->data_len, hex, g_hud_err_streak,
+                      g_hud.last_street, g_hud.last_dist);
             return;
         }
         if (msg->func_id == HUD_FUNC_CREATE_INSTANCE &&
@@ -169,9 +357,96 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
                 g_created_inst[handle] = inst_id;
                 g_created_seen[handle] = 1;
                 bridge_log("[HUD_RX] CREATE handle=%u -> inst=0x%04x", (unsigned)handle, (unsigned)inst_id);
-            } else if (!g_hud.open) {
-                /* Another client (factory EBNavi) created a HUD instance */
-                g_factory_busy_until_ms = now_ms() + 8000ULL;
+            } else if (!g_hud_opening) {
+                /* Another client (factory EBNavi or Kombi overlay) created a HUD instance */
+                if (!g_hud.open) {
+                    g_factory_busy_until_ms = now_ms() + 8000ULL;
+                } else if (!g_hud.oem_preempted) {
+                    g_hud.oem_preempted = 1;
+                    g_hud.oem_preempt_since_ms = now_ms();
+                }
+                bridge_log("[HUD_RX] EXTERNAL CREATE handle=%u inst=0x%04x -> yield",
+                           (unsigned)handle, (unsigned)inst_id);
+                event_log("[HUD_RX] EXTERNAL CREATE handle=%u inst=0x%04x -> yield",
+                          (unsigned)handle, (unsigned)inst_id);
+            }
+            return;
+        }
+        if (msg->func_id == HUD_FUNC_IS_VISIBLE) {
+            if (g_hud.vis_raw_logs < 8) {
+                char hex[32];
+                size_t hpos = 0;
+                uint16_t ncopy = msg->data_len > 8 ? 8 : msg->data_len;
+                for (uint16_t i = 0; i < ncopy && hpos + 3 < sizeof(hex); i++) {
+                    hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02x", msg->data ? msg->data[i] : 0);
+                }
+                if (hpos == 0) snprintf(hex, sizeof(hex), "-");
+                bridge_log("[HUD_VIS_RAW] op=0x%02x len=%u data=%s", msg->op_type, msg->data_len, hex);
+                g_hud.vis_raw_logs++;
+            }
+            if ((msg->op_type == 0x0D || msg->op_type == 0x0C || msg->op_type == 0x0E) &&
+                msg->data && msg->data_len >= 1) {
+                g_hud.vis_poll_ever_replied = 1;
+                uint16_t inst = (msg->data_len >= 3) ? get_be16(msg->data) : g_hud.frame_id;
+                uint8_t vis = (msg->data_len >= 3) ? (msg->data[2] ? 1 : 0)
+                                                   : (msg->data[msg->data_len - 1] ? 1 : 0);
+                int vis_changed = 0;
+                if (inst == g_hud.frame_id) {
+                    if (!g_hud.frame_vis_known || g_hud.frame_vis != vis) vis_changed = 1;
+                    g_hud.frame_vis_known = 1;
+                    g_hud.frame_vis = vis;
+                } else if (inst == g_hud.icon_front || inst == g_hud.icon1_id || inst == g_hud.icon2_id) {
+                    if (inst == g_hud.icon_front) {
+                        if (!g_hud.icon_vis_known || g_hud.icon_vis != vis) vis_changed = 1;
+                        g_hud.icon_vis_known = 1;
+                        g_hud.icon_vis = vis;
+                    }
+                }
+                if (vis_changed) {
+                    bridge_log("[HUD_VIS] inst=0x%04x vis=%u (frame=%u icon=%u)",
+                               (unsigned)inst, (unsigned)vis,
+                               (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+                    event_log("[HUD_VIS] inst=0x%04x vis=%u (frame=%u icon=%u)",
+                              (unsigned)inst, (unsigned)vis,
+                              (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+                }
+                if (g_hud.open && g_hud.last_hash != 0) {
+                    int any_hidden = (g_hud.frame_vis_known && g_hud.frame_vis == 0) ||
+                                     (g_hud.icon_vis_known && g_hud.icon_vis == 0);
+                    if (any_hidden && !g_hud.oem_preempted) {
+                        g_hud.oem_preempted = 1;
+                        g_hud.oem_preempt_since_ms = now_ms();
+                        bridge_log("[HUD_YIELD] OEM prompt active (frame_vis=%u icon_vis=%u); yielding HUD",
+                                   (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+                        event_log("[HUD_YIELD] OEM prompt active (frame_vis=%u icon_vis=%u); yielding HUD",
+                                  (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+                    } else if (!any_hidden && g_hud.oem_preempted) {
+                        g_hud.oem_preempted = 0;
+                        g_hud.need_full_restore = 1;
+                        bridge_log("[HUD_RESUME] OEM prompt cleared (frame_vis=%u icon_vis=%u); restoring HUD",
+                                   (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+                        event_log("[HUD_RESUME] OEM prompt cleared (frame_vis=%u icon_vis=%u); restoring HUD",
+                                  (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+                    }
+                }
+            }
+            return;
+        }
+        if (msg->func_id == HUD_FUNC_SET_VISIBILITY && msg->op_type == VMOST_OP_STATUS &&
+            msg->data && msg->data_len >= 3) {
+            uint16_t inst = get_be16(msg->data);
+            uint8_t vis = msg->data[2] ? 1 : 0;
+            bridge_log("[HUD_RX] STATUS SET_VIS inst=0x%04x vis=%u", (unsigned)inst, (unsigned)vis);
+            event_log("[HUD_RX] STATUS SET_VIS inst=0x%04x vis=%u", (unsigned)inst, (unsigned)vis);
+            if (g_hud.open && g_hud.last_hash != 0 &&
+                (inst == g_hud.frame_id || inst == g_hud.icon_front)) {
+                if (vis == 0 && !g_hud.oem_preempted) {
+                    g_hud.oem_preempted = 1;
+                    g_hud.oem_preempt_since_ms = now_ms();
+                } else if (vis == 1 && g_hud.oem_preempted) {
+                    g_hud.oem_preempted = 0;
+                    g_hud.need_full_restore = 1;
+                }
             }
             return;
         }
@@ -192,6 +467,20 @@ static void on_most_msg(const VMost_Msg_t *msg, void *user_data) {
             }
             bridge_log("[HUD_RX] SIZE inst=0x%04x -> %ux%u",
                        (unsigned)g_queried_inst, (unsigned)g_queried_w, (unsigned)g_queried_h);
+            return;
+        }
+        if (msg->op_type == VMOST_OP_STATUS || msg->func_id == 0x0C01 || msg->func_id == HUD_FUNC_RELEASE_INSTANCE) {
+            char hex[32];
+            size_t hpos = 0;
+            uint16_t ncopy = msg->data_len > 8 ? 8 : msg->data_len;
+            for (uint16_t i = 0; i < ncopy && hpos + 3 < sizeof(hex); i++) {
+                hpos += (size_t)snprintf(hex + hpos, sizeof(hex) - hpos, "%02x", msg->data ? msg->data[i] : 0);
+            }
+            if (hpos == 0) snprintf(hex, sizeof(hex), "-");
+            bridge_log("[HUD_RX] func=0x%04x op=0x%02x len=%u data=%s",
+                       msg->func_id, msg->op_type, msg->data_len, hex);
+            event_log("[HUD_RX] func=0x%04x op=0x%02x len=%u data=%s",
+                      msg->func_id, msg->op_type, msg->data_len, hex);
         }
     }
 }
@@ -228,6 +517,7 @@ static int all_all_created(void) {
 }
 
 static void pump_until(int vmost_fd, int duration_ms, int (*pred)(void)) {
+    if (vmost_fd < 0) return;
     uint64_t end = now_ms() + (uint64_t)duration_ms;
     while (g_running && now_ms() < end) {
         if (pred && pred()) break;
@@ -437,16 +727,20 @@ static void hud_session_close(int vmost_fd) {
         vmostFblockShadowDeregister(0xF1, 0x00);
     }
     memset(&g_hud, 0, sizeof(g_hud));
+    g_hud_err_streak = 0;
     bridge_log("HUD session closed cleanly");
+    event_log("HUD session closed cleanly");
 }
 
 static int hud_session_open(int vmost_fd, uint16_t dev_override) {
     g_stage = "hud_session_open";
+    g_hud_opening = 1;
     memset(&g_hud, 0, sizeof(g_hud));
     memset((void *)g_created_inst, 0, sizeof(g_created_inst));
     memset((void *)g_created_seen, 0, sizeof(g_created_seen));
     g_mhp_ready = 0;
     g_hud_error_seen = 0;
+    g_hud_err_streak = 0;
 
     uint16_t dev = dev_override ? dev_override : find_hud_dev();
     g_hud.dev = dev;
@@ -501,9 +795,12 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
     if (!all_core_created()) {
         bridge_log("HUD open FAILED: missing core InstanceIDs (frame=%u dist=%u unit=%u street=%u icon1=%u)",
                    g_hud.frame_id, g_hud.dist_id, g_hud.unit_id, g_hud.street_id, g_hud.icon1_id);
+        g_hud_opening = 0;
         hud_session_close(vmost_fd);
         return -1;
     }
+    g_hud_opening = 0;
+    g_factory_busy_until_ms = 0;
 
     send_hud_add_item(dev, 20, g_hud.frame_id, 0x14, g_hud.dist_id);
     send_hud_add_item(dev, 21, g_hud.frame_id, 0x14, g_hud.unit_id);
@@ -528,41 +825,77 @@ static int hud_session_open(int vmost_fd, uint16_t dev_override) {
 
     g_hud.icon_front = g_hud.icon1_id;
     g_hud.lane_front = g_hud.lane1_id;
+    g_hud.is_vis_supported = 1;
+    g_hud.frame_vis_known = 0;
+    g_hud.frame_vis = 1;
+    g_hud.icon_vis_known = 0;
+    g_hud.icon_vis = 1;
+    g_hud.oem_preempted = 0;
+    g_hud.need_full_restore = 0;
+    g_hud.oem_preempt_since_ms = 0;
+    g_hud.last_vis_poll_ms = now_ms();
+    g_hud.last_refresh_ms = now_ms();
     g_hud.last_keepalive_ms = now_ms();
+    g_hud.last_vis_assert_ms = 0;
     vmostMostPacketizerFlush(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
     pump_until(vmost_fd, 150, NULL);
 
     bridge_log("HUD ready: frame=0x%04x icon=(0x%04x,0x%04x %ux%u) lane=(0x%04x,0x%04x %ux%u)",
                g_hud.frame_id, g_hud.icon1_id, g_hud.icon2_id, g_icon_w, g_icon_h,
                g_hud.lane1_id, g_hud.lane2_id, g_lane_w, g_lane_h);
+    event_log("HUD ready: frame=0x%04x icon=(0x%04x,0x%04x %ux%u) lane=(0x%04x,0x%04x %ux%u)",
+              g_hud.frame_id, g_hud.icon1_id, g_hud.icon2_id, g_icon_w, g_icon_h,
+              g_hud.lane1_id, g_hud.lane2_id, g_lane_w, g_lane_h);
     return 0;
 }
 
-static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame) {
+static void hud_session_poll_vis(int vmost_fd, uint64_t tnow) {
+    if (!g_hud.open || !g_hud.is_vis_supported || g_hud.frame_id == 0) return;
+    uint16_t dev = g_hud.dev;
+    send_hud_u16(dev, HUD_FUNC_IS_VISIBLE, VMOST_OP_START_RES_ACK, g_hud.frame_id);
+    if (g_hud.icon_front) {
+        send_hud_u16(dev, HUD_FUNC_IS_VISIBLE, VMOST_OP_START_RES_ACK, g_hud.icon_front);
+    }
+    vmostMostPacketizerFlush(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
+    g_hud.last_vis_poll_ms = tnow;
+    pump_until(vmost_fd, 25, NULL);
+}
+
+static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame, int force_full) {
     if (!g_hud.open || !frame || !frame->visible) return;
-    if (frame->content_hash == g_hud.last_hash) return;
+    if (g_hud.oem_preempted && !force_full) return;
+    if (!force_full && frame->content_hash == g_hud.last_hash) return;
     g_stage = "hud_session_render";
 
     uint16_t dev = g_hud.dev;
+    uint64_t tnow = now_ms();
 
-    /* GuidingIcon: draw on back buffer and swap (or hide-draw-show if single buffer) */
-    uint16_t icon_back = (g_hud.icon2_id && g_hud.icon_front == g_hud.icon1_id)
-                             ? g_hud.icon2_id
-                             : g_hud.icon1_id;
-    int icon_double = (g_hud.icon2_id != 0 && icon_back != g_hud.icon_front);
-    if (!icon_double) {
-        send_hud_set_vis(dev, icon_back, 0);
-    }
-    draw_poly_list(dev, icon_back, frame->icon_polys, frame->icon_poly_count);
-    if (icon_double) {
-        send_hud_switch_vis(dev, g_hud.icon_front, icon_back);
-        g_hud.icon_front = icon_back;
-    } else {
-        send_hud_set_vis(dev, icon_back, 1);
+    /* GuidingIcon (120x72): redraw on geometry change OR explicit full restore/refresh */
+    if (force_full || frame->icon_hash != g_hud.last_icon_hash) {
+        uint16_t icon_back = (g_hud.icon2_id && g_hud.icon_front == g_hud.icon1_id)
+                                 ? g_hud.icon2_id
+                                 : g_hud.icon1_id;
+        int icon_double = (g_hud.icon2_id != 0 && icon_back != g_hud.icon_front);
+        if (!icon_double || force_full) {
+            send_hud_set_vis(dev, icon_back, 0);
+        }
+        draw_poly_list(dev, icon_back, frame->icon_polys, frame->icon_poly_count);
+        if (icon_double && !force_full) {
+            send_hud_switch_vis(dev, g_hud.icon_front, icon_back);
+            g_hud.icon_front = icon_back;
+        } else {
+            /* Show new buffer first so periodic 12s refresh never flashes a blank frame */
+            send_hud_set_vis(dev, icon_back, 1);
+            if (icon_double) {
+                send_hud_set_vis(dev, g_hud.icon_front, 0);
+            }
+            g_hud.icon_front = icon_back;
+        }
+        g_hud.last_icon_hash = frame->icon_hash;
     }
 
-    /* LaneGuidance (184x17) */
-    if (g_hud.lane1_id) {
+    /* Separate LaneGuidance (184x17) slot: kept hidden when composited inside GuidingIcon */
+    if (g_hud.lane1_id && (force_full || frame->lane_hash != g_hud.last_lane_hash)) {
         if (frame->lane_visible && frame->lane_poly_count > 0) {
             uint16_t lane_back = (g_hud.lane2_id && g_hud.lane_front == g_hud.lane1_id)
                                      ? g_hud.lane2_id
@@ -572,7 +905,7 @@ static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame) 
                 send_hud_set_vis(dev, lane_back, 0);
             }
             draw_poly_list(dev, lane_back, frame->lane_polys, frame->lane_poly_count);
-            if (lane_double) {
+            if (lane_double && !force_full) {
                 send_hud_switch_vis(dev, g_hud.lane_front, lane_back);
                 g_hud.lane_front = lane_back;
             } else {
@@ -584,59 +917,57 @@ static void hud_session_render_frame(int vmost_fd, const HudRenderFrame *frame) 
                 g_hud.lane_front = lane_back;
             }
             g_hud.lane_was_visible = 1;
-        } else if (g_hud.lane_was_visible) {
+        } else if (g_hud.lane_was_visible || force_full) {
             send_hud_set_vis(dev, g_hud.lane1_id, 0);
             if (g_hud.lane2_id) send_hud_set_vis(dev, g_hud.lane2_id, 0);
             g_hud.lane_was_visible = 0;
         }
+        g_hud.last_lane_hash = frame->lane_hash;
     }
 
-    /* Update text fields only when changed */
-    if (strcmp(g_hud.last_dist, frame->dist_text) != 0) {
+    /* Update text fields on change, OR re-send all fields during full restore/refresh */
+    if (force_full || strcmp(g_hud.last_dist, frame->dist_text) != 0) {
         send_hud_text(dev, g_hud.dist_id, frame->dist_text);
         snprintf(g_hud.last_dist, sizeof(g_hud.last_dist), "%s", frame->dist_text);
     }
-    if (strcmp(g_hud.last_unit, frame->unit_text) != 0) {
+    if (force_full || strcmp(g_hud.last_unit, frame->unit_text) != 0) {
         send_hud_text(dev, g_hud.unit_id, frame->unit_text);
         snprintf(g_hud.last_unit, sizeof(g_hud.last_unit), "%s", frame->unit_text);
     }
-    if (strcmp(g_hud.last_street, frame->street_text) != 0) {
+    if (force_full || strcmp(g_hud.last_street, frame->street_text) != 0) {
         send_hud_text(dev, g_hud.street_id, frame->street_text);
         snprintf(g_hud.last_street, sizeof(g_hud.last_street), "%s", frame->street_text);
     }
 
-    if (g_hud.last_hash == 0) {
+    /* Assert frame visibility only on initial draw or explicit full restore/refresh (never on dist ticks) */
+    if (g_hud.last_hash == 0 || force_full) {
         send_hud_set_vis(dev, g_hud.frame_id, 1);
+        send_hud_set_vis(dev, g_hud.dist_id, 1);
+        send_hud_set_vis(dev, g_hud.unit_id, 1);
+        send_hud_set_vis(dev, g_hud.street_id, 1);
+        if (g_hud.icon_front) send_hud_set_vis(dev, g_hud.icon_front, 1);
+        if (g_hud.lane_was_visible && g_hud.lane_front) {
+            send_hud_set_vis(dev, g_hud.lane_front, 1);
+        }
+        g_hud.last_vis_assert_ms = tnow;
+        g_hud.last_refresh_ms = tnow;
     }
 
     int frc = vmostMostPacketizerFlush(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
     if (frc != 0) {
         bridge_log("Flush(render) -> %d (%s)", frc, vmostErrToString(frc));
+        event_log("Flush(render) -> %d (%s)", frc, vmostErrToString(frc));
+    } else {
+        g_hud_err_streak = 0;
     }
     g_hud.last_hash = frame->content_hash;
     g_hud.last_keepalive_ms = now_ms();
     pump_until(vmost_fd, 60, NULL);
 }
 
-static void hud_session_keepalive(int vmost_fd, uint64_t tnow) {
-    if (!g_hud.open || g_hud.frame_id == 0) return;
-    uint16_t dev = g_hud.dev;
-    send_hud_set_vis(dev, g_hud.frame_id, 1);
-    if (g_hud.icon_front) send_hud_set_vis(dev, g_hud.icon_front, 1);
-    if (g_hud.lane_was_visible && g_hud.lane_front) {
-        send_hud_set_vis(dev, g_hud.lane_front, 1);
-    }
-    int frc = vmostMostPacketizerFlush(dev, HUD_FBLOCK_ID, HUD_INST_ID, HUD_FUNC_TERMINAL_INTERFACE, 0);
-    if (frc != 0) {
-        bridge_log("Flush(keepalive) -> %d (%s)", frc, vmostErrToString(frc));
-    }
-    g_hud.last_keepalive_ms = tnow;
-    pump_until(vmost_fd, 30, NULL);
-}
-
-static int bind_rgd_socket(void) {
-    unlink(CARPLAY_RGD_SOCK_PATH);
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+static int bind_unix_sock(const char *path, int type, int do_listen) {
+    unlink(path);
+    int fd = socket(AF_UNIX, type | SOCK_NONBLOCK, 0);
     if (fd < 0) {
         perror("socket");
         return -1;
@@ -644,16 +975,93 @@ static int bind_rgd_socket(void) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", CARPLAY_RGD_SOCK_PATH);
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
     if (bind(fd, (const struct sockaddr *)&addr, sizeof(addr)) != 0) {
         perror("bind");
         close(fd);
         return -1;
     }
-    chmod(CARPLAY_RGD_SOCK_PATH, 0666);
+    chmod(path, 0666);
+    if (do_listen && listen(fd, HUD_LOG_MAX_CLIENTS) != 0) {
+        perror("listen");
+        close(fd);
+        return -1;
+    }
     return fd;
 }
 
+static int bind_rgd_socket(void) {
+    return bind_unix_sock(CARPLAY_RGD_SOCK_PATH, SOCK_DGRAM, 0);
+}
+
+static void bind_log_sockets(void) {
+    g_log_stream_listen_fd = bind_unix_sock(HUD_LOG_STREAM_SOCK_PATH, SOCK_STREAM, 1);
+    g_log_ingest_fd = bind_unix_sock(HUD_LOG_INGEST_SOCK_PATH, SOCK_DGRAM, 0);
+}
+
+static void close_log_sockets(void) {
+    for (int i = 0; i < HUD_LOG_MAX_CLIENTS; i++) {
+        if (g_log_clients[i] >= 0) {
+            close(g_log_clients[i]);
+            g_log_clients[i] = -1;
+        }
+    }
+    if (g_log_stream_listen_fd >= 0) {
+        close(g_log_stream_listen_fd);
+        g_log_stream_listen_fd = -1;
+        unlink(HUD_LOG_STREAM_SOCK_PATH);
+    }
+    if (g_log_ingest_fd >= 0) {
+        close(g_log_ingest_fd);
+        g_log_ingest_fd = -1;
+        unlink(HUD_LOG_INGEST_SOCK_PATH);
+    }
+}
+
+static uint64_t hud_bridge_tick_active(int vmost_fd, const HudRenderFrame *frame, int state_dirty, uint64_t tnow) {
+    if (!g_hud.open || !frame || !frame->visible) return tnow;
+
+    if (g_hud.last_hash != 0 && g_hud.is_vis_supported &&
+        tnow >= g_hud.last_vis_poll_ms &&
+        (tnow - g_hud.last_vis_poll_ms) >= 1000ULL) {
+        hud_session_poll_vis(vmost_fd, tnow);
+        tnow = now_ms();
+    }
+    if (g_hud.oem_preempted) {
+        /* Yield silently while OEM speed-camera/alert prompt is active.
+         * Only probe-restore on timeout if 0x0205 visibility polling is NOT actively reporting vis=0. */
+        if (tnow >= g_hud.oem_preempt_since_ms &&
+            (tnow - g_hud.oem_preempt_since_ms) >= 15000ULL) {
+            g_hud.oem_preempt_since_ms = tnow;
+            if (!g_hud.vis_poll_ever_replied) {
+                bridge_log("[HUD_PROBE] OEM yield >15s; attempting gentle restore");
+                event_log("[HUD_PROBE] OEM yield >15s; attempting gentle restore");
+                g_hud.oem_preempted = 0;
+                g_hud.need_full_restore = 0;
+                hud_session_render_frame(vmost_fd, frame, 1);
+                tnow = now_ms();
+            } else {
+                bridge_log("[HUD_YIELD_HOLD] OEM still active per 0x0205 (frame=%u icon=%u)",
+                           (unsigned)g_hud.frame_vis, (unsigned)g_hud.icon_vis);
+            }
+        }
+    } else if (g_hud.need_full_restore || g_hud.last_hash == 0) {
+        g_hud.need_full_restore = 0;
+        hud_session_render_frame(vmost_fd, frame, 1);
+        tnow = now_ms();
+    } else if (state_dirty || frame->content_hash != g_hud.last_hash) {
+        hud_session_render_frame(vmost_fd, frame, 0);
+        tnow = now_ms();
+    } else if (tnow >= g_hud.last_refresh_ms &&
+               (tnow - g_hud.last_refresh_ms) >= 12000ULL) {
+        /* Gentle post-popup recovery (12s) including icon redraw in case OEM wiped without IsVisible=0 */
+        hud_session_render_frame(vmost_fd, frame, 1);
+        tnow = now_ms();
+    }
+    return tnow;
+}
+
+#ifndef HUD_BRIDGE_HOST_TEST
 static void print_usage(const char *prog) {
     printf("Usage:\n"
            "  %s [--dev 0x0101] [--ascii] [--log /tmp/hud_bridge.log]\n"
@@ -702,6 +1110,9 @@ int main(int argc, char **argv) {
 
     if (log_path) {
         g_log_fp = fopen(log_path, "w");
+        if (!test_lanes) {
+            g_ev_fp = fopen("/tmp/hud_bridge_events.log", "w");
+        }
     }
 
     LogDefaultDomainSet("hud_bridge");
@@ -709,9 +1120,15 @@ int main(int argc, char **argv) {
 
     int sock_fd = -1;
     if (!test_lanes) {
+        bind_log_sockets();
         sock_fd = bind_rgd_socket();
-        if (sock_fd < 0) return 1;
-        bridge_log("Listening on %s (ascii=%d)", CARPLAY_RGD_SOCK_PATH, g_force_ascii);
+        if (sock_fd < 0) {
+            close_log_sockets();
+            return 1;
+        }
+        bridge_log("Listening on %s (v=0.13.16, ascii=%d, log_stream=%s)",
+                   CARPLAY_RGD_SOCK_PATH, g_force_ascii,
+                   (g_log_stream_listen_fd >= 0) ? HUD_LOG_STREAM_SOCK_PATH : "off");
     }
 
     int rc = vmostConnect(on_most_msg, NULL, 0);
@@ -737,7 +1154,7 @@ int main(int argc, char **argv) {
             hud_render_build_test_frame(g_icon_w, g_icon_h, g_lane_w, g_lane_h, test_street, &frame);
             bridge_log("Drawing test-lanes frame: icon_polys=%u lane_polys=%u street='%s'",
                        (unsigned)frame.icon_poly_count, (unsigned)frame.lane_poly_count, frame.street_text);
-            hud_session_render_frame(vmost_fd, &frame);
+            hud_session_render_frame(vmost_fd, &frame, 1);
             pump_until(vmost_fd, 8000, NULL);
             hud_session_close(vmost_fd);
         }
@@ -754,16 +1171,39 @@ int main(int argc, char **argv) {
     uint8_t  prev_log_rs = 0xFF, prev_log_supp = 0xFF, prev_log_lane_show = 0xFF;
     uint16_t prev_log_man_idx = 0xFFFF;
     uint32_t prev_log_5204 = 0;
+    uint8_t  prev_ev_rs = 0xFF, prev_ev_type = 0xFF, prev_ev_lane = 0xFF;
+    uint16_t prev_ev_man_idx = 0xFFFF;
+    char     prev_ev_street[HUD_STR_MAX] = { 0 };
 
+    int unexpected_exit = 0;
     while (g_running) {
-        struct pollfd pfds[2];
+        struct pollfd pfds[4];
         nfds_t nfds = 0;
+        int idx_rgd = -1, idx_vmost = -1, idx_log_srv = -1, idx_log_in = -1;
+
+        idx_rgd = (int)nfds;
         pfds[nfds].fd = sock_fd;
         pfds[nfds].events = POLLIN;
         pfds[nfds].revents = 0;
         nfds++;
+
         if (vmost_fd >= 0) {
+            idx_vmost = (int)nfds;
             pfds[nfds].fd = vmost_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (g_log_stream_listen_fd >= 0) {
+            idx_log_srv = (int)nfds;
+            pfds[nfds].fd = g_log_stream_listen_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (g_log_ingest_fd >= 0) {
+            idx_log_in = (int)nfds;
+            pfds[nfds].fd = g_log_ingest_fd;
             pfds[nfds].events = POLLIN;
             pfds[nfds].revents = 0;
             nfds++;
@@ -771,12 +1211,22 @@ int main(int argc, char **argv) {
 
         g_stage = "main_poll";
         int prc = poll(pfds, nfds, 100);
-        if (prc < 0 && errno != EINTR) break;
+        if (prc < 0 && errno != EINTR) {
+            unexpected_exit = 1;
+            break;
+        }
+
+        if (prc > 0 && idx_log_srv >= 0 && (pfds[idx_log_srv].revents & POLLIN)) {
+            log_stream_accept_clients();
+        }
+        if (prc > 0 && idx_log_in >= 0 && (pfds[idx_log_in].revents & POLLIN)) {
+            log_ingest_drain();
+        }
 
         uint64_t tnow = now_ms();
         int state_dirty = 0;
 
-        if (prc > 0 && (pfds[0].revents & POLLIN)) {
+        if (prc > 0 && idx_rgd >= 0 && (pfds[idx_rgd].revents & POLLIN)) {
             uint8_t buf[4096];
             for (int burst = 0; burst < 32; burst++) {
                 ssize_t n = recv(sock_fd, buf, sizeof(buf), MSG_DONTWAIT);
@@ -816,12 +1266,14 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (nfds > 1 && prc > 0 && (pfds[1].revents & POLLIN)) {
+        if (idx_vmost >= 0 && prc > 0 && (pfds[idx_vmost].revents & POLLIN)) {
             if (vmostProcessMessages() != 0) {
                 bridge_log("vmostProcessMessages error; closing HUD session");
                 hud_session_close(vmost_fd);
+                unexpected_exit = 1;
                 break;
             }
+            tnow = now_ms();
         }
 
         if (g_hud_error_seen && g_hud.open) {
@@ -845,25 +1297,45 @@ int main(int argc, char **argv) {
             if (g_hud.open) {
                 HudRenderFrame frame;
                 hud_render_build_frame(&st, tnow, g_icon_w, g_icon_h, g_lane_w, g_lane_h, &frame);
-                if (frame.visible && (state_dirty || frame.content_hash != g_hud.last_hash)) {
-                    hud_session_render_frame(vmost_fd, &frame);
-                } else if (frame.visible && (tnow - g_hud.last_keepalive_ms) >= 15000ULL) {
-                    hud_session_keepalive(vmost_fd, tnow);
+                if (frame.visible) {
+                    if (st.route_state != prev_ev_rs || st.man_current_idx != prev_ev_man_idx ||
+                        frame.man_type != prev_ev_type || frame.lane_visible != prev_ev_lane ||
+                        strcmp(frame.street_text, prev_ev_street) != 0) {
+                        event_log("FRAME rs=%u man=%u/%u type=%u ang=%d lane=%u(%u) dist='%s%s' street='%s' (len=%zu)",
+                                  (unsigned)st.route_state, (unsigned)st.man_current_idx, (unsigned)st.man_count,
+                                  (unsigned)frame.man_type, (int)frame.exit_angle,
+                                  (unsigned)frame.lane_visible, (unsigned)frame.icon_poly_count,
+                                  frame.dist_text, frame.unit_text, frame.street_text, strlen(frame.street_text));
+                        prev_ev_rs = st.route_state;
+                        prev_ev_man_idx = st.man_current_idx;
+                        prev_ev_type = frame.man_type;
+                        prev_ev_lane = frame.lane_visible;
+                        snprintf(prev_ev_street, sizeof(prev_ev_street), "%s", frame.street_text);
+                    }
+                    tnow = hud_bridge_tick_active(vmost_fd, &frame, state_dirty, tnow);
                 }
             }
         } else if (g_hud.open) {
             bridge_log("Guidance inactive (route_state=%u stopped=%u rx=(%u,%u,%u)); releasing HUD",
                        (unsigned)st.route_state, (unsigned)st.stopped_explicit,
                        (unsigned)rx5201_cnt, (unsigned)rx5202_cnt, (unsigned)rx5204_cnt);
+            event_log("Guidance inactive (route_state=%u stopped=%u rx=(%u,%u,%u)); releasing HUD",
+                      (unsigned)st.route_state, (unsigned)st.stopped_explicit,
+                      (unsigned)rx5201_cnt, (unsigned)rx5202_cnt, (unsigned)rx5204_cnt);
             hud_session_close(vmost_fd);
         }
+        log_ingest_drain();
+        log_stream_accept_clients();
     }
 
-    bridge_log("Shutting down hud_bridge (sig=%d)...", (int)g_term_sig);
+    bridge_log("Shutting down hud_bridge (sig=%d unexpected=%d)...", (int)g_term_sig, unexpected_exit);
     hud_session_close(vmost_fd);
     vmostDisconnect();
     close(sock_fd);
     unlink(CARPLAY_RGD_SOCK_PATH);
+    close_log_sockets();
     if (g_log_fp) fclose(g_log_fp);
-    return 0;
+    if (g_ev_fp) fclose(g_ev_fp);
+    return unexpected_exit ? 1 : 0;
 }
+#endif /* HUD_BRIDGE_HOST_TEST */

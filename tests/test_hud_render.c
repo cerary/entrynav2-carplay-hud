@@ -135,18 +135,33 @@ int main(void) {
     assert(strcmp(frame.dist_text, "1.5") == 0);
     assert(strcmp(frame.unit_text, "km") == 0);
     assert(strcmp(frame.street_text, "中关村大街") == 0);
-    assert(frame.icon_poly_count >= 4);
-    assert(frame.lane_poly_count >= 8);
+    /* Lane guidance is composited in top 27px of GuidingIcon (120x72), arrow scaled/lowered below */
+    assert(frame.lane_poly_count == 0);
+    assert(frame.icon_poly_count >= 12);
     assert_polys_in_bounds(frame.icon_polys, frame.icon_poly_count, 120, 72);
-    assert_polys_in_bounds(frame.lane_polys, frame.lane_poly_count, 184, 17);
 
-    /* Verify both white (recommended) and dim (non-recommended) lane polygons exist */
-    int has_white = 0, has_dim = 0;
-    for (uint8_t i = 0; i < frame.lane_poly_count; i++) {
-        if (frame.lane_polys[i].color == HUD_COLOR_WHITE) has_white = 1;
-        if (frame.lane_polys[i].color == HUD_COLOR_DIM) has_dim = 1;
+    /* Verify both white (recommended) and dim (non-recommended) lane polygons exist in top 27px,
+     * and the scaled maneuver arrow sits below y=27 */
+    int has_white_lane = 0, has_dim_lane = 0, has_lowered_arrow = 0;
+    for (uint8_t i = 0; i < frame.icon_poly_count; i++) {
+        uint16_t max_y = 0, min_y = 999;
+        if (frame.icon_polys[i].kind == HUD_CMD_CIRCLE) {
+            min_y = max_y = frame.icon_polys[i].cy;
+        } else {
+            for (uint8_t k = 0; k < frame.icon_polys[i].num_pts; k++) {
+                if (frame.icon_polys[i].xy[k * 2 + 1] < min_y) min_y = frame.icon_polys[i].xy[k * 2 + 1];
+                if (frame.icon_polys[i].xy[k * 2 + 1] > max_y) max_y = frame.icon_polys[i].xy[k * 2 + 1];
+            }
+        }
+        if (max_y <= 27) {
+            if (frame.icon_polys[i].color == HUD_COLOR_WHITE) has_white_lane = 1;
+            if (frame.icon_polys[i].color == HUD_COLOR_DIM) has_dim_lane = 1;
+        }
+        if (min_y >= 28 && frame.icon_polys[i].color == HUD_COLOR_WHITE) {
+            has_lowered_arrow = 1;
+        }
     }
-    assert(has_white && has_dim);
+    assert(has_white_lane && has_dim_lane && has_lowered_arrow);
 
     /* 4. Reroute debounce: transient state=0 within 2500ms keeps visible */
     t = 0;
@@ -266,17 +281,18 @@ int main(void) {
 
     hud_render_build_test_frame(120, 72, 184, 17, "长安街", &frame);
     assert(frame.visible == 1 && frame.lane_visible == 1);
+    assert(frame.lane_poly_count == 0);
     assert_polys_in_bounds(frame.icon_polys, frame.icon_poly_count, 120, 72);
-    assert_polys_in_bounds(frame.lane_polys, frame.lane_poly_count, 184, 17);
     int lane_has_arc = 0;
-    for (uint8_t i = 0; i < frame.lane_poly_count; i++) {
-        if (frame.lane_polys[i].kind == HUD_CMD_CIRCLE && frame.lane_polys[i].circle_type == HUD_CIRCLE_ARC) {
+    for (uint8_t i = 0; i < frame.icon_poly_count; i++) {
+        if (frame.icon_polys[i].kind == HUD_CMD_CIRCLE && frame.icon_polys[i].circle_type == HUD_CIRCLE_ARC &&
+            frame.icon_polys[i].cy <= 27) {
             lane_has_arc = 1;
         }
     }
     assert(lane_has_arc);
 
-    /* Overflow (>7) lanes should show 0x021E filled ellipsis dots */
+    /* Overflow (>5 in 120px) lanes should show 0x021E filled ellipsis dots inside top 27px */
     RgdState st_ov;
     rgd_state_init(&st_ov);
     st_ov.route_state = 1;
@@ -302,15 +318,16 @@ int main(void) {
     }
     hud_render_build_frame(&st_ov, 1000, 120, 72, 184, 17, &frame);
     assert(frame.lane_visible == 1);
-    assert_polys_in_bounds(frame.lane_polys, frame.lane_poly_count, 184, 17);
+    assert(frame.lane_poly_count == 0);
+    assert_polys_in_bounds(frame.icon_polys, frame.icon_poly_count, 120, 72);
     int lane_dot_cnt = 0;
-    for (uint8_t i = 0; i < frame.lane_poly_count; i++) {
-        if (frame.lane_polys[i].kind == HUD_CMD_CIRCLE && frame.lane_polys[i].circle_type == HUD_CIRCLE_FILLED) {
+    for (uint8_t i = 0; i < frame.icon_poly_count; i++) {
+        if (frame.icon_polys[i].kind == HUD_CMD_CIRCLE && frame.icon_polys[i].circle_type == HUD_CIRCLE_FILLED &&
+            frame.icon_polys[i].cy <= 27) {
             lane_dot_cnt++;
         }
     }
     assert(lane_dot_cnt == 6); /* 3 dots left + 3 dots right */
-    assert_polys_in_bounds(frame.lane_polys, frame.lane_poly_count, 184, 17);
 
     /* 7. Verify MOST string encoding (ASCII -> 0x01, Chinese -> 0x00 + UTF-16BE + 0x0000) */
     uint8_t enc[64];
@@ -485,6 +502,94 @@ int main(void) {
         }
     }
     assert(rb_arc_ok);
+
+    /* 11. Empty CURRENT_ROAD_NAME / DESTINATION_NAME must NOT wipe cached street;
+     *     newlines/non-BMP emoji are stripped and street_text caps at 24 chars */
+    RgdState st_str;
+    rgd_state_init(&st_str);
+    t = 0;
+    t += add_u8(tlvs + t, IAP2_RGU_STATE, 1);
+    t += add_str(tlvs + t, IAP2_RGU_CURRENT_ROAD_NAME, "长安街");
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_COUNT, 1);
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_CURRENT_LIST, 0);
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_UPDATE, tlvs, t);
+    assert(rgd_state_ingest(&st_str, pkt, n, 6000) == 1);
+
+    /* Send empty CURRENT_ROAD_NAME delta update -> cached "长安街" must survive */
+    t = 0;
+    t += add_tlv(tlvs + t, IAP2_RGU_CURRENT_ROAD_NAME, (const uint8_t *)"", 1);
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_UPDATE, tlvs, t);
+    assert(rgd_state_ingest(&st_str, pkt, n, 6100) == 1);
+    hud_render_build_frame(&st_str, 6100, 120, 72, 184, 17, &frame);
+    assert(strcmp(frame.street_text, "长安街") == 0);
+
+    /* Multi-line + emoji maneuver desc fallback strips emoji/newlines and caps cleanly */
+    t = 0;
+    t += add_u16(tlvs + t, IAP2_RGM_INDEX, 40);
+    t += add_u8(tlvs + t, IAP2_RGM_MANEUVER_TYPE, 2);
+    t += add_str(tlvs + t, IAP2_RGM_MANEUVER_DESCRIPTION,
+                 "\xF0\x9F\x93\xB7前方限速拍照\n请减速慢行进入测试高架桥主路东向西方向出口");
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_MANEUVER, tlvs, t);
+    assert(rgd_state_ingest(&st_str, pkt, n, 6200) == 1);
+
+    /* Point current maneuver to index 41 (not yet received) while 0 was never inserted -> nearest fallback finds 40 */
+    t = 0;
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_COUNT, 45);
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_CURRENT_LIST, 41);
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_UPDATE, tlvs, t);
+    assert(rgd_state_ingest(&st_str, pkt, n, 6250) == 1);
+    hud_render_build_frame(&st_str, 6250, 120, 72, 184, 17, &frame);
+    assert(frame.man_type == 2);
+    assert(strcmp(frame.street_text, "长安街") == 0); /* current_road still preferred over desc */
+
+    /* If current_road is empty, desc is sanitized (no emoji, newline -> space, <= 24 chars) */
+    st_str.current_road[0] = '\0';
+    hud_render_build_frame(&st_str, 6260, 120, 72, 184, 17, &frame);
+    assert(strncmp(frame.street_text, "前方限速拍照 请减速慢行", strlen("前方限速拍照 请减速慢行")) == 0);
+    assert(strstr(frame.street_text, "\n") == NULL);
+
+    /* 12. Verify icon_hash stays constant when only distance changes, while content_hash changes */
+    st_str.dist_maneuver_m = 400;
+    st_str.has_dist_maneuver_m = 1;
+    st_str.dist_maneuver_unit = 2;
+    HudRenderFrame f_a, f_b;
+    hud_render_build_frame(&st_str, 6300, 120, 72, 184, 17, &f_a);
+    st_str.dist_maneuver_m = 350;
+    hud_render_build_frame(&st_str, 6400, 120, 72, 184, 17, &f_b);
+    assert(f_a.icon_hash == f_b.icon_hash);
+    assert(f_a.lane_hash == f_b.lane_hash);
+    assert(f_a.content_hash != f_b.content_hash);
+
+    /* 13. Switching navigation source clears stale maneuvers/lanes/road from previous app */
+    RgdState st_sw;
+    rgd_state_init(&st_sw);
+    t = 0;
+    t += add_u16(tlvs + t, IAP2_RGM_INDEX, 8);
+    t += add_u8(tlvs + t, IAP2_RGM_MANEUVER_TYPE, 2);
+    t += add_str(tlvs + t, IAP2_RGM_AFTER_MANEUVER_ROAD_NAME, "Apple Road");
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_MANEUVER, tlvs, t);
+    rgd_state_ingest(&st_sw, pkt, n, 7000);
+    t = 0;
+    t += add_u8(tlvs + t, IAP2_RGU_STATE, 1);
+    t += add_str(tlvs + t, IAP2_RGU_SOURCE_NAME, "Maps");
+    t += add_str(tlvs + t, IAP2_RGU_CURRENT_ROAD_NAME, "Apple Cur");
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_COUNT, 10);
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_CURRENT_LIST, 8);
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_UPDATE, tlvs, t);
+    rgd_state_ingest(&st_sw, pkt, n, 7010);
+    hud_render_build_frame(&st_sw, 7010, 120, 72, 184, 17, &frame);
+    assert(strcmp(frame.street_text, "Apple Road") == 0);
+
+    t = 0;
+    t += add_u8(tlvs + t, IAP2_RGU_STATE, 1);
+    t += add_str(tlvs + t, IAP2_RGU_SOURCE_NAME, "高德地图");
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_COUNT, 2);
+    t += add_u16(tlvs + t, IAP2_RGU_MANEUVER_CURRENT_LIST, 0);
+    n = build_msg(pkt, IAP2_MSG_ROUTE_GUIDANCE_UPDATE, tlvs, t);
+    rgd_state_ingest(&st_sw, pkt, n, 7050);
+    hud_render_build_frame(&st_sw, 7050, 120, 72, 184, 17, &frame);
+    assert(frame.street_text[0] == '\0');
+    assert(frame.man_type == 0);
 
     printf("ALL test_hud_render ASSERTIONS PASSED!\n");
     return 0;

@@ -17,7 +17,11 @@
 #include <poll.h>
 #include <time.h>
 #include <signal.h>
+#include <errno.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
+#include "iap2_rgd.h"
 #include "vmost_api.h"
 
 static volatile int g_rx_count = 0;
@@ -271,13 +275,69 @@ static int parse_hex_bytes(const char *hex, uint8_t *out, size_t max_len, uint16
     return 0;
 }
 
+static volatile sig_atomic_t g_stream_stop = 0;
+
+static void on_stream_sig(int sig) {
+    (void)sig;
+    g_stream_stop = 1;
+}
+
+static int run_stream_logs(void) {
+    signal(SIGINT, on_stream_sig);
+    signal(SIGTERM, on_stream_sig);
+    signal(SIGPIPE, SIG_IGN);
+
+    int fd = -1;
+    for (int attempt = 0; attempt < 25 && !g_stream_stop; attempt++) {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0) {
+            perror("socket");
+            return 1;
+        }
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", HUD_LOG_STREAM_SOCK_PATH);
+        if (connect(fd, (const struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            break;
+        }
+        close(fd);
+        fd = -1;
+        usleep(200 * 1000);
+    }
+    if (fd < 0) {
+        fprintf(stderr, "Failed to connect to %s\n", HUD_LOG_STREAM_SOCK_PATH);
+        return 1;
+    }
+
+    char buf[4096];
+    while (!g_stream_stop) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, 1000);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (rc == 0) continue;
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) break;
+            if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) break;
+            fflush(stdout);
+        }
+    }
+    close(fd);
+    return 0;
+}
+
 static void print_usage(const char *prog) {
     printf("Usage:\n"
            "  %s --status                          # Read-only: ownAddr, MPR, FBlocks/Shadows\n"
            "  %s --probe-read [dev_addr_hex]       # Register 0x82/0x00 shadow + read-only HUD query (default dev=0xFFFF)\n"
            "  %s --test-draw [dev_addr_hex]        # Non-destructive 8s HUD arrow+text test (auto-cleans on exit)\n"
-           "  %s --inject <dev.fb.inst.func.op[.hex]> [wait_ms]\n",
-           prog, prog, prog, prog);
+           "  %s --inject <dev.fb.inst.func.op[.hex]> [wait_ms]\n"
+           "  %s --stream-logs                     # Stream live HUD bridge/shim logs from /tmp/hud_log.sock\n",
+           prog, prog, prog, prog, prog);
 }
 
 int main(int argc, char **argv) {
@@ -289,6 +349,7 @@ int main(int argc, char **argv) {
     int mode_status = 1;
     int mode_probe_read = 0;
     int mode_test_draw = 0;
+    int mode_stream_logs = 0;
     uint16_t probe_dev = 0xFFFF;
     uint16_t draw_dev = 0;
     const char *inject_spec = NULL;
@@ -312,10 +373,16 @@ int main(int argc, char **argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 wait_ms = atoi(argv[++i]);
             }
+        } else if (strcmp(argv[i], "--stream-logs") == 0) {
+            mode_stream_logs = 1;
         } else {
             print_usage(argv[0]);
             return 1;
         }
+    }
+
+    if (mode_stream_logs) {
+        return run_stream_logs();
     }
 
     LogDefaultDomainSet("hud_probe");
