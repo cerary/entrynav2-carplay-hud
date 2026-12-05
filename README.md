@@ -1,4 +1,4 @@
-# EntryNav2 CarPlay → 原厂光学 MOST HUD 实时导航投射（`hud-port`）
+# MINI EntryNav2 CarPlay → 原厂光学 MOST HUD 实时导航投射（`mini-entrynav2-carplay-hud`）
 
 **语言 / Language：** [简体中文](README.md) | [English](README.en.md)
 
@@ -6,9 +6,13 @@
 >
 > **原创声明与非商业许可**：本项目全部纯 C 核心代码均由作者独立抓包分析与从零编写，仅允许个人学习、技术研究与非商业自用，**严禁用于任何商业用途**（详情见文末与 [LICENSE](LICENSE)）。
 
-将 iPhone **CarPlay 实时导航引导（矢量转向/环岛/终点图标、出口角度与岔路、距离/单位、中文/英文路名、车道引导）** 实时投射到 **MINI / BMW EntryNav2** 主机的原厂光学风挡抬头显示（MOST `FBlock 0x82 / Inst 0x00` `HUDTerminal`）。
+将 iPhone **CarPlay 实时导航引导（矢量转向/环岛/终点图标、出口角度与岔路、距离/单位、中文/英文路名、车道引导）** 实时投射到 **MINI F 系列 EntryNav2** 主机的原厂光学风挡抬头显示（MOST `FBlock 0x82 / Inst 0x00` `HUDTerminal`）。
 
-> 本仓库仅包含车机端纯 C 核心工程（`carplay-shim.so`、`hud_bridge`、`hud_probe`、`rgd_listen`、渲染器、单元测试与 systemd 部署模板），不含 Android 调试端 APK 与车机专有闭源库。
+> **🚗 车型适配与兼容性说明**：
+> - 本项目所有渲染坐标、圆弧比例、中规 `apnl6` 原厂测速/导航避让及 `systemd` 部署脚本，**均基于 2021 款 MINI F56 JCW（EntryNav2 ARMv7 Linux 3.12.25 + 光学 MOST HUD）实车开发与调优**。
+> - 其余 BMW / MINI EntryNav2 车型（尤其是欧美版 `EBNavigation`、非光学 MOST HUD 或不同固件版本）存在接口与服务差异，**请勿直接照搬，务必先用 `/tmp` 内存模式验证**。
+>
+> 本仓库仅包含车机端纯 C 核心工程（`carplay-shim.so`、`apnl6-hud-shim.so`、`hud_bridge`、`hud_probe`、`rgd_listen`、渲染器、单元测试与 systemd 部署模板），不含 Android 调试端 APK 与车机专有闭源库。
 >
 > **⚠️ 使用前置条件（请先阅读）**：
 > - 本项目所有部署、运行库提取、交叉链接与服务注入操作，**均以“你的 EntryNav2 小主机已通过 ENET 开通 `root` SSH 登录权限”为绝对前提**（且车辆需原厂/已配置 CarPlay 与光学 MOST HUD）。

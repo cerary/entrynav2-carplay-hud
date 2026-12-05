@@ -1,4 +1,4 @@
-# EntryNav2 CarPlay → OEM Optical MOST HUD (`hud-port`)
+# MINI EntryNav2 CarPlay → OEM Optical MOST HUD (`mini-entrynav2-carplay-hud`)
 
 **Language / 语言：** [简体中文](README.md) | [English](README.en.md)
 
@@ -6,9 +6,13 @@
 >
 > **Original Work & Noncommercial License**: All pure-C core code in this repository is 100% original work written from scratch via real-vehicle captures and protocol analysis. Permitted for personal learning, research, and noncommercial use only — **commercial use is strictly prohibited** (see [LICENSE](LICENSE)).
 
-Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination icons, exit angles & junction branches, distance/units, UTF-16BE street names, and lane guidance) rendered onto the factory windshield Head-Up Display of **MINI / BMW EntryNav2** head units over MOST `FBlock 0x82 / Inst 0x00` (`HUDTerminal`).
+Real-time **iPhone CarPlay Route Guidance** (vector turn/roundabout/destination icons, exit angles & junction branches, distance/units, UTF-16BE street names, and lane guidance) rendered onto the factory windshield Head-Up Display of **MINI F-series EntryNav2** head units over MOST `FBlock 0x82 / Inst 0x00` (`HUDTerminal`).
 
-> This repository contains only the pure-C head-unit core (`carplay-shim.so`, `hud_bridge`, `hud_probe`, `rgd_listen`, renderer, unit tests, and `systemd` templates). It excludes the Android companion APK and proprietary head-unit libraries.
+> **🚗 Vehicle Compatibility Notice**:
+> - All layout geometry, `0x021E` arc calibration, Asia-region `apnl6` OEM speed-camera/nav yield hooks, and `systemd` templates in this repository are **developed and tuned specifically on a 2021 MINI F56 JCW (EntryNav2 ARMv7 Linux 3.12.25 + optical MOST HUD)**.
+> - Other BMW / MINI EntryNav2 head units (especially EU/US `EBNavigation`, non-MOST HUD variants, or different firmware revisions) may differ in service names or HUD behavior — **always verify in RAM-only `/tmp` mode first**.
+>
+> This repository contains only the pure-C head-unit core (`carplay-shim.so`, `apnl6-hud-shim.so`, `hud_bridge`, `hud_probe`, `rgd_listen`, renderer, unit tests, and `systemd` templates). It excludes the Android companion APK and proprietary head-unit libraries.
 >
 > **⚠️ Prerequisites (Read First)**:
 > - Everything in this repository (extracting head-unit libraries for cross-linking, uploading binaries, injecting `carplay-shim.so`, and managing `systemd` units) **strictly assumes your EntryNav2 head unit already has `root` SSH access enabled over ENET** (alongside working CarPlay and the factory optical MOST HUD).
