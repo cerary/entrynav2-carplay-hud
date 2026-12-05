@@ -1,5 +1,6 @@
 #define HUD_BRIDGE_HOST_TEST 1
 
+#include "../include/hud_oem_obs.h"
 #include "../include/hud_render.h"
 #include "../include/iap2_rgd.h"
 #include "../include/vmost_api.h"
@@ -11,7 +12,6 @@
 typedef struct {
     uint32_t total_msgs;
     uint32_t flushes;
-    uint32_t is_visible_queries;
     uint32_t set_vis_mutations;
     uint32_t text_mutations;
     uint32_t poly_mutations;
@@ -51,9 +51,7 @@ int vmostMostMsgSend(VMost_Msg_t *msg) {
     if (!msg) return -1;
     g_bus.total_msgs++;
     if (msg->fblock_id == HUD_FBLOCK_ID) {
-        if (msg->func_id == HUD_FUNC_IS_VISIBLE) {
-            g_bus.is_visible_queries++;
-        } else if (msg->func_id == HUD_FUNC_SET_VISIBILITY) {
+        if (msg->func_id == HUD_FUNC_SET_VISIBILITY) {
             g_bus.set_vis_mutations++;
         } else if (msg->func_id == HUD_FUNC_TEXTAREA_SET_TEXT) {
             g_bus.text_mutations++;
@@ -102,10 +100,6 @@ static void setup_open_session(uint64_t t_ms) {
     g_hud.icon1_id = 0x0005;
     g_hud.icon2_id = 0x0006;
     g_hud.icon_front = 0x0005;
-    g_hud.is_vis_supported = 1;
-    g_hud.last_vis_poll_ms = t_ms;
-    g_hud.last_refresh_ms = t_ms;
-    g_hud.last_keepalive_ms = t_ms;
     g_hud_opening = 0;
 }
 
@@ -133,110 +127,143 @@ static HudRenderFrame make_frame(uint32_t hash, const char *dist) {
     return f;
 }
 
-static void inject_ext_create(uint16_t handle, uint16_t inst_id) {
-    uint8_t data[4];
-    put_be16(data, handle);
-    put_be16(data + 2, inst_id);
-    VMost_Msg_t m;
-    memset(&m, 0, sizeof(m));
-    m.fblock_id = HUD_FBLOCK_ID;
-    m.inst_id = HUD_INST_ID;
-    m.func_id = HUD_FUNC_CREATE_INSTANCE;
-    m.op_type = 0x0D;
-    m.data_len = 4;
-    m.data = data;
-    on_most_msg(&m, NULL);
-}
-
-static void inject_is_vis_reply(uint16_t inst_id, uint8_t vis) {
-    uint8_t data[3];
-    put_be16(data, inst_id);
-    data[2] = vis;
-    VMost_Msg_t m;
-    memset(&m, 0, sizeof(m));
-    m.fblock_id = HUD_FBLOCK_ID;
-    m.inst_id = HUD_INST_ID;
-    m.func_id = HUD_FUNC_IS_VISIBLE;
-    m.op_type = 0x0D;
-    m.data_len = 3;
-    m.data = data;
-    on_most_msg(&m, NULL);
+static void test_stream_only(void) {
+    int out[2], phone[2];
+    assert(pipe(out) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, phone) == 0);
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    assert(saved >= 0 && dup2(out[1], STDOUT_FILENO) >= 0);
+    close(out[1]);
+    bridge_log("offline");
+    assert(g_log_ring_len > 0);
+    g_log_clients[0] = phone[0];
+    bridge_log("online");
+    event_log("example");
+    close(phone[0]);
+    g_log_clients[0] = -1;
+    char bytes[512] = {0};
+    assert(recv(phone[1], bytes, sizeof(bytes) - 1, MSG_WAITALL) > 0);
+    close(phone[1]);
+    assert(strstr(bytes, "[BRIDGE]") && strstr(bytes, "online") && strstr(bytes, "[EVENT]") && strstr(bytes, "example"));
+    fflush(stdout);
+    assert(dup2(saved, STDOUT_FILENO) >= 0);
+    close(saved);
+    assert(read(out[0], bytes, sizeof(bytes)) == 0);
+    close(out[0]);
 }
 
 int main(void) {
-    /* Case 1: Clock skew/underflow guard on EXTERNAL CREATE + 15s recovery clears oem_preempted */
-    setup_open_session(85000);
-    HudRenderFrame f1 = make_frame(100, "500");
-    g_test_now_ms = 85050;
-    hud_bridge_tick_active(-1, &f1, 1, g_test_now_ms);
-    assert(g_hud.last_hash == 100);
-    uint32_t mut_after_init = display_mutations(&g_bus);
-    assert(mut_after_init > 0);
+    test_stream_only();
 
-    /* Simulate stale tnow (88234) passed in while on_most_msg stamps 88239 */
-    uint64_t stale_tnow = 88234;
-    g_test_now_ms = 88239;
-    inject_ext_create(113, 0x000c);
-    assert(g_hud.oem_preempted == 1);
-    assert(g_hud.oem_preempt_since_ms == 88239);
-
-    /* Must NOT underflow and trigger immediate restore */
-    HudRenderFrame f2 = make_frame(101, "450");
-    hud_bridge_tick_active(-1, &f2, 1, stale_tnow);
-    assert(g_hud.oem_preempted == 1);
-    assert(display_mutations(&g_bus) == mut_after_init);
-
-    /* During 14s yield: 0x0205 queries run every 1s, zero display mutations */
-    for (uint64_t t = 89239; t <= 102239; t += 1000) {
-        g_test_now_ms = t;
-        hud_bridge_tick_active(-1, &f2, 1, g_test_now_ms);
-        assert(g_hud.oem_preempted == 1);
-        assert(display_mutations(&g_bus) == mut_after_init);
-    }
-    assert(g_bus.is_visible_queries >= 13);
-
-    /* At +15s with no 0x0205 reply: gentle restore runs ONCE and clears oem_preempted=0 */
-    g_test_now_ms = 103239;
-    hud_bridge_tick_active(-1, &f2, 0, g_test_now_ms);
-    assert(g_hud.oem_preempted == 0);
-    assert(g_hud.last_hash == 101);
-    uint32_t mut_after_restore = display_mutations(&g_bus);
-    assert(mut_after_restore > mut_after_init);
-
-    /* Next 1s tick updates immediately (no longer locked at 15s intervals) */
-    g_test_now_ms = 104239;
-    HudRenderFrame f3 = make_frame(102, "400");
-    hud_bridge_tick_active(-1, &f3, 1, g_test_now_ms);
-    assert(g_hud.last_hash == 102);
-    assert(display_mutations(&g_bus) > mut_after_restore);
-
-    /* Case 2: When 0x0205 DOES reply with vis=0, strict yield holds past 15s until vis=1 */
+    /* Case 1: Initial render, delta-only distance tick, and zero idle forced redraws */
+    memset(&g_oem, 0, sizeof(g_oem));
+    g_oem.obs_fd = -1;
     setup_open_session(1000);
-    HudRenderFrame g1 = make_frame(200, "300");
-    g_test_now_ms = 1050;
-    hud_bridge_tick_active(-1, &g1, 1, g_test_now_ms);
-    uint32_t g_mut0 = display_mutations(&g_bus);
 
-    g_test_now_ms = 2000;
-    inject_is_vis_reply(0x0001, 0);
-    assert(g_hud.vis_poll_ever_replied == 1);
-    assert(g_hud.oem_preempted == 1);
+    HudRenderFrame f1 = make_frame(100, "500");
+    hud_bridge_tick_active(-1, &f1, 1, 1050);
+    assert(g_hud.last_hash == 100);
+    assert(strcmp(g_hud.last_dist, "500") == 0);
+    uint32_t after_init = display_mutations(&g_bus);
 
-    g_test_now_ms = 18000;
-    HudRenderFrame g2 = make_frame(201, "250");
-    hud_bridge_tick_active(-1, &g2, 1, g_test_now_ms);
-    assert(g_hud.oem_preempted == 1);
-    assert(display_mutations(&g_bus) == g_mut0);
+    /* Distance tick sends ONLY dist text (no SetVisibility spam, no icon redraw) */
+    HudRenderFrame f2 = make_frame(101, "450");
+    uint32_t vis_before = g_bus.set_vis_mutations;
+    hud_bridge_tick_active(-1, &f2, 1, 2050);
+    assert(g_bus.set_vis_mutations == vis_before);
+    assert(display_mutations(&g_bus) == after_init + 1);
+    assert(strcmp(g_hud.last_dist, "450") == 0);
 
-    g_test_now_ms = 19000;
-    inject_is_vis_reply(0x0001, 1);
-    assert(g_hud.oem_preempted == 0);
+    /* 60 seconds idle -> ZERO forced redraws */
+    uint32_t after_delta = display_mutations(&g_bus);
+    for (uint64_t t = 3000; t <= 63000; t += 3000) {
+        g_test_now_ms = t;
+        hud_bridge_tick_active(-1, &f2, 0, t);
+    }
+    assert(display_mutations(&g_bus) == after_delta);
+
+    /* Case 2: apnl6 TopFrame2 speed-camera yield, hold, swap, and exact clearance */
+    HudOemEvent ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.magic[0] = HUD_OEM_MAGIC_0;
+    ev.magic[1] = HUD_OEM_MAGIC_1;
+    ev.kind = HUD_OEM_EV_SET_VIS;
+    ev.val = 1;
+    ev.func_id = HUD_FUNC_SET_VISIBILITY;
+    ev.obj_inst = 0x0042;
+    ev.op_type = VMOST_OP_START_RESULT;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+    assert(display_mutations(&g_bus) == after_delta + 1); /* single frame_id hide */
+    uint32_t after_yield = display_mutations(&g_bus);
+
+    /* Guidance changes + 30s pass while OEM TopFrame2 is active -> ZERO mutations */
+    HudRenderFrame f3 = make_frame(102, "120");
+    for (uint64_t t = 65000; t <= 95000; t += 2000) {
+        g_test_now_ms = t;
+        hud_bridge_tick_active(-1, &f3, 1, t);
+    }
+    assert(display_mutations(&g_bus) == after_yield);
+
+    /* Unrelated vis=0 (0x0099) must NOT clear hold */
+    ev.obj_inst = 0x0099;
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+    hud_bridge_tick_active(-1, &f3, 1, 96000);
+    assert(display_mutations(&g_bus) == after_yield);
+
+    /* 0x020E swap 0x0042 -> 0x0043, then vis=0 on 0x0043 -> clears hold & restores latest frame once */
+    ev.kind = HUD_OEM_EV_SWITCH_VIS;
+    ev.obj_inst = 0x0042;
+    ev.extra_inst = 0x0043;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+
+    ev.kind = HUD_OEM_EV_SET_VIS;
+    ev.obj_inst = 0x0043;
+    ev.extra_inst = 0;
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
     assert(g_hud.need_full_restore == 1);
-    hud_bridge_tick_active(-1, &g2, 0, g_test_now_ms);
-    assert(g_hud.need_full_restore == 0);
-    assert(g_hud.last_hash == 201);
-    assert(display_mutations(&g_bus) > g_mut0);
 
-    printf("test_hud_bridge: ALL TESTS PASSED (queries=%u)\n", g_bus.is_visible_queries);
+    hud_bridge_tick_active(-1, &f3, 0, 97000);
+    assert(display_mutations(&g_bus) > after_yield);
+    assert(strcmp(g_hud.last_dist, "120") == 0);
+
+    /* Case 3: OEM hold survives session close, and 0x0203 release clears it */
+    ev.kind = HUD_OEM_EV_SET_VIS;
+    ev.obj_inst = 0x0050;
+    ev.val = 1;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 1);
+    hud_session_close(-1);
+    assert(g_hud.open == 0);
+    assert(hud_oem_is_active() == 1);
+
+    ev.kind = HUD_OEM_EV_RELEASE;
+    ev.obj_inst = 0x0050;
+    ev.val = 0;
+    hud_oem_handle_event(-1, &ev);
+    assert(hud_oem_is_active() == 0);
+
+    /* Case 4: Unrelated FBlock messages do not pollute log ring */
+    size_t before_unrelated = g_log_ring_head;
+    uint8_t spy_payload[4] = { 0x11, 0x22, 0x33, 0x44 };
+    VMost_Msg_t spy_m;
+    memset(&spy_m, 0, sizeof(spy_m));
+    spy_m.fblock_id = 0xF1;
+    spy_m.inst_id = 0x10;
+    spy_m.func_id = 0x0401;
+    spy_m.op_type = VMOST_OP_STATUS;
+    spy_m.data_len = 4;
+    spy_m.data = spy_payload;
+    for (int i = 0; i < 8; i++) {
+        on_most_msg(&spy_m, NULL);
+    }
+    assert(g_log_ring_head == before_unrelated);
+
+    printf("test_hud_bridge: ALL TESTS PASSED\n");
     return 0;
 }

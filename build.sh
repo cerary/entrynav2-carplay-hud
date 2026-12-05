@@ -64,7 +64,18 @@ zig cc \
   "$ROOT/src/rgd_listen.c" \
   -o "$OUT_DIR/rgd_listen"
 
-echo "[4/4] Building hud_bridge..."
+echo "[4/5] Building apnl6-hud-shim.so..."
+zig cc \
+  -target arm-linux-gnueabihf.2.15 \
+  -mcpu=cortex_a15+neon \
+  -O2 -Wall -Wextra -shared -fPIC \
+  -I"$ROOT/include" \
+  "$ROOT/src/apnl6_shim.c" \
+  -ldl -lpthread \
+  -Wl,-soname,apnl6-hud-shim.so \
+  -o "$OUT_DIR/apnl6-hud-shim.so"
+
+echo "[5/5] Building hud_bridge..."
 zig cc \
   -target arm-linux-gnueabihf.2.15 \
   -mcpu=cortex_a15+neon \
@@ -77,8 +88,10 @@ zig cc \
   -Wl,--allow-shlib-undefined \
   -o "$OUT_DIR/hud_bridge"
 
+python3 "$ROOT/tests/check_diagnostic_assets.py" "$OUT_DIR"
+
 echo "=== Verification ==="
-for art in "$OUT_DIR/hud_probe" "$OUT_DIR/carplay-shim.so" "$OUT_DIR/rgd_listen" "$OUT_DIR/hud_bridge"; do
+for art in "$OUT_DIR/hud_probe" "$OUT_DIR/carplay-shim.so" "$OUT_DIR/apnl6-hud-shim.so" "$OUT_DIR/rgd_listen" "$OUT_DIR/hud_bridge"; do
   echo "--- $art ---"
   file "$art"
   if [ -n "$READELF" ] && [ -x "$READELF" ]; then

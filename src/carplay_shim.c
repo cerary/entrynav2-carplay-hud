@@ -27,7 +27,6 @@
 #include <stdint.h>
 #include <string.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -96,7 +95,6 @@ static void shim_log(const char *fmt, ...) {
     size_t total = (size_t)head + (size_t)body;
     if (total >= sizeof(line)) total = sizeof(line) - 1;
 
-    int sent = 0;
     if (pthread_mutex_trylock(&g_log_mu) == 0) {
         if (g_log_dgram_fd < 0) {
             g_log_dgram_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
@@ -106,28 +104,12 @@ static void shim_log(const char *fmt, ...) {
             memset(&addr, 0, sizeof(addr));
             addr.sun_family = AF_UNIX;
             snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", HUD_LOG_INGEST_SOCK_PATH);
-            if (sendto(g_log_dgram_fd, line, total, MSG_DONTWAIT,
-                       (const struct sockaddr *)&addr, sizeof(addr)) == (ssize_t)total) {
-                sent = 1;
-            }
+            (void)sendto(g_log_dgram_fd, line, total, MSG_DONTWAIT,
+                       (const struct sockaddr *)&addr, sizeof(addr));
         }
         pthread_mutex_unlock(&g_log_mu);
     }
 
-    /* Fallback to bounded 32KB file only if bridge log ingest socket is unavailable */
-    if (!sent) {
-        int fd = open("/tmp/carplay_shim.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
-        if (fd < 0) return;
-        off_t sz = lseek(fd, 0, SEEK_END);
-        if (sz > 32 * 1024) {
-            ftruncate(fd, 0);
-            lseek(fd, 0, SEEK_SET);
-        }
-        line[total] = '\n';
-        ssize_t wr = write(fd, line, total + 1);
-        (void)wr;
-        close(fd);
-    }
 }
 
 static void resolve_syms(void) {

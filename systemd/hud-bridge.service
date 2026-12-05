@@ -2,10 +2,14 @@
 Description=CarPlay iAP2 -> EntryNav2 MOST HUD Bridge
 After=vmostd.service
 Wants=vmostd.service
+Before=CARPLAY.service apnl6.service
 
 [Service]
 Type=simple
-ExecStart=/tmp/hud_bridge --log /tmp/hud_bridge.log
+StandardOutput=null
+StandardError=null
+Environment="LD_LIBRARY_PATH=/usr/local/lib"
+ExecStart=/tmp/hud_bridge
 Restart=on-failure
 RestartSec=3
 
